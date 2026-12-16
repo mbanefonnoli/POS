@@ -88,8 +88,8 @@ These do not block Phase 1, but most block Phase 2.
 2. **The real menu, with real prices and a VAT group for each item.** The prototype's
    are samples and are being discarded.
 3. **Counter tablet and barista phone/tablet** — model, OS version, and screen size.
-   This decides the breakpoints I design against and whether the private-CA approach
-   (architecture §4.1) is practical on them.
+   This decides the breakpoints I design against, and whether kiosk mode is workable
+   without MDM (architecture §4.2).
 4. **A ticket or label printer, or none?** Phase 3 builds the optional drinks ticket
    only if there is something to print on.
 5. **Card terminal bank and model** — recorded now even though it is not integrated,
@@ -111,7 +111,7 @@ These do not block Phase 1, but most block Phase 2.
    iPad's hardware mute switch silences web audio and a web page cannot detect it. The
    five-minute late warning is the visual backstop, but the owner should know the
    limitation rather than discover it.
-8. **Sign-off on deferring the cloud dashboard** (architecture §2) — the one place I
+10. **Sign-off on deferring the cloud dashboard** (architecture §2) — the one place I
    think the brief overbuilds.
 
 ---
@@ -122,7 +122,7 @@ Recorded so they are visible rather than buried in the code.
 
 | Decision | Why | Reversible? |
 |---|---|---|
-| Server-Sent Events rather than WebSockets | Automatic reconnection and `Last-Event-ID` replay are exactly required test 10, with no library | Easily, in Phase 3 |
+| Server-Sent Events rather than WebSockets | One-directional push over a LAN, no library needed. **Note:** the browser's own `Last-Event-ID` replay is not used — see the row below | Easily, in Phase 3 |
 | One Node process, not services | A coffee shop peaks at a few orders a minute | Easily |
 | ~~Private CA~~ → **public certificate via DNS-01** | **Reversed after review.** A web page cannot install a trust anchor on iOS or Android, and a certificate error is not a secure context, so the stated "never block a sale" fallback did not exist | Needs a domain; see owner question 7 |
 | Windows rather than Linux for the hub | The fiscal driver is a Windows product; that constraint wins | Only if a Linux driver exists |

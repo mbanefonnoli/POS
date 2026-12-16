@@ -299,10 +299,15 @@ CREATE TABLE shop_event (
 );
 ```
 
-`ticket_event.seq` is the hub-wide sequence that the barista device sends back as
-`Last-Event-ID` when it reconnects. That single column is what makes required test 10
-work: two minutes offline, reconnect, replay from the last seq seen, nothing missed and
-nothing repeated.
+`shop_event.seq` is the hub-wide cursor. **The device persists it and passes it back
+as `GET /events?since=<seq>` — it is not the browser's `Last-Event-ID`.** My first
+draft relied on `Last-Event-ID`, which the review showed is lost on a page reload, and
+a page reload is exactly what a sleeping or evicted tablet does. Our own cursor
+survives a reload, a reboot and a flat battery; the browser's does not.
+
+The stream is shop-wide rather than ticket-only for the same reason: a single cursor
+can replay one sequence, and a reconnecting *counter* needs receipt-state and sold-out
+changes, not just tickets. That is what makes required test 10 work for both screens.
 
 A ticket is created **when payment is captured**, not when the receipt resolves.
 

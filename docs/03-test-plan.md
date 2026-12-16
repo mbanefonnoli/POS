@@ -19,7 +19,7 @@ the code so a failure says which rule broke.
 |---|---|---|---|
 | Unit | Vitest | Money arithmetic, VAT resolution, snapshot rules, undo inversion, the receipt state machine as a pure function | ms |
 | Hub integration | Vitest + a real SQLite file | Idempotency, order numbering, role enforcement, crash recovery, backup/restore | <1s each |
-| Fiscal | Vitest + `SimulatorAdapter` | Every fault in `02-fiscal-receipt-states.md` §7 | <1s each |
+| Fiscal | Vitest + `SimulatorAdapter` | Every fault in `02-fiscal-receipt-states.md` §8 | <1s each |
 | Device | Two hub instances + SSE clients | Reconnection, replay, exactly-once delivery | seconds |
 | Browser | Playwright | A full sale at tablet and phone sizes, in Romanian and English; keyboard; focus | seconds |
 | Accessibility | axe-core in Playwright | WCAG 2.2 AA, contrast, names, roles | seconds |
