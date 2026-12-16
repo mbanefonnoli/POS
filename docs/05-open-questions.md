@@ -71,6 +71,12 @@ explicit statement of what is unproven — which the brief anticipates.
    the POS does affect them?
 8. **Who services the device, and what is the response time** if it fails during
    trading hours?
+9. **Does the DxPrint driver run as a Windows service, or as a tray application that
+   needs a logged-in session?** This decides whether the hub can run as a service at
+   all. A service in Session 0 cannot interact with a desktop tray app, and the failure
+   mode is the worst possible: after a power cut the hub comes up, takes orders and
+   captures payments, and only then finds it cannot issue a receipt. **Ask before
+   buying.**
 
 ---
 
@@ -91,8 +97,20 @@ These do not block Phase 1, but most block Phase 2.
 6. **How many staff, and who is an owner?** Rule 14 has exactly two roles. If the shop
    needs a third — a supervisor who can void but not change prices — say so now rather
    than in Phase 4.
-7. **Does the shop already have a `.ro` domain and DNS control?** Only relevant if we
-   revisit the public-certificate option.
+7. **Does the shop have a domain with DNS control?** This is now load-bearing rather
+   than optional. The Phase 0 review ruled out the private-CA approach — a web page
+   cannot install a trust anchor on an iPad or an Android tablet, so pairing could not
+   have done it. The recommended approach is a real certificate issued over DNS-01 for
+   a name resolving to the hub's LAN address, which needs a domain the owner controls.
+   **If there is no domain, the fallback is plain HTTP on an isolated LAN, which does
+   not meet the brief's HTTPS requirement and would need to be accepted explicitly.**
+8. **Is a wired counter terminal acceptable instead of a tablet?** Risk R7, rewritten
+   after review: a Wi-Fi drop stops the shop selling and the design does not prevent
+   that. A wired counter removes the risk entirely. It costs the tablet's flexibility.
+9. **Is sound alone acceptable as the new-order signal on the barista screen?** An
+   iPad's hardware mute switch silences web audio and a web page cannot detect it. The
+   five-minute late warning is the visual backstop, but the owner should know the
+   limitation rather than discover it.
 8. **Sign-off on deferring the cloud dashboard** (architecture §2) — the one place I
    think the brief overbuilds.
 
@@ -106,9 +124,12 @@ Recorded so they are visible rather than buried in the code.
 |---|---|---|
 | Server-Sent Events rather than WebSockets | Automatic reconnection and `Last-Event-ID` replay are exactly required test 10, with no library | Easily, in Phase 3 |
 | One Node process, not services | A coffee shop peaks at a few orders a minute | Easily |
-| Private CA rather than a public certificate | Never depends on the internet, including at renewal | Yes, but it touches every paired device |
+| ~~Private CA~~ → **public certificate via DNS-01** | **Reversed after review.** A web page cannot install a trust anchor on iOS or Android, and a certificate error is not a secure context, so the stated "never block a sale" fallback did not exist | Needs a domain; see owner question 7 |
 | Windows rather than Linux for the hub | The fiscal driver is a Windows product; that constraint wins | Only if a Linux driver exists |
 | ULIDs rather than integer keys | Devices generate ids, which is what makes rule 9 work | No — it is structural |
 | VAT rates in basis points, money in bani | No float touches money or tax anywhere | No — it is the point |
 | Build the `outbox` table in Phase 2 but drain it never | Keeps Phase 5 cheap without building it now | Yes |
+| Devices keep their own replay cursor rather than using SSE `Last-Event-ID` | **Changed after review.** `Last-Event-ID` is lost on a page reload, which is exactly what a sleeping tablet does | No — it is a correctness fix |
+| The barista ticket is created at payment, not after the receipt resolves | **Changed after review.** Otherwise a paper jam stops a paid customer's drink being made | No |
+| One `attempt_uuid` per transmission attempt, not one per sale | **Changed after review.** One per sale made a genuine double print invisible to reconciliation | No |
 | `drawing` referenced by name, not tile colour | The prototype's colour lookup gives two products sharing a colour each other's picture | No — it is a bug fix |

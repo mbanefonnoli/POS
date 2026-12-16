@@ -86,7 +86,8 @@ CREATE TABLE product_price (
   product_id    TEXT NOT NULL REFERENCES product(id),
   price_bani    INTEGER NOT NULL,
   starts_at     INTEGER NOT NULL,
-  created_by    TEXT NOT NULL REFERENCES staff(id)
+  created_by    TEXT NOT NULL REFERENCES staff(id),
+  UNIQUE (product_id, starts_at)       -- otherwise "the current price" is a coin toss
 );
 
 CREATE TABLE option_choice (                -- sizes, milks, extras
@@ -123,7 +124,11 @@ CREATE TABLE "order" (
   order_number    INTEGER NOT NULL,     -- rule 10: allocated by the hub
   customer_name   TEXT,                 -- rule 16: nulled at end of day
   service         TEXT NOT NULL CHECK (service IN ('takeaway','sit_in')),
-  state           TEXT NOT NULL,        -- see 02-fiscal-receipt-states.md
+  state           TEXT NOT NULL CHECK (state IN ('draft','paid','closed','abandoned')),
+                  -- The ORDER's own lifecycle only. The receipt's state lives in
+                  -- fiscal_receipt.state and is authoritative for anything fiscal.
+                  -- These two columns are deliberately different vocabularies so
+                  -- they can never be confused for one another.
   opened_by       TEXT NOT NULL REFERENCES staff(id),
   opened_at       INTEGER NOT NULL,
   device_id       TEXT NOT NULL REFERENCES device(id),
@@ -179,14 +184,27 @@ CREATE TABLE payment (
   card_confirmed_by TEXT REFERENCES staff(id),   -- card is confirmed by hand
   taken_by        TEXT NOT NULL REFERENCES staff(id),
   taken_at        INTEGER NOT NULL,
-  command_id      TEXT NOT NULL UNIQUE REFERENCES command_log(id)
+  command_id      TEXT NOT NULL UNIQUE REFERENCES command_log(id),
+  UNIQUE (order_id)        -- one payment per order. No split payments in release one.
 );
 ```
 
-`command_id UNIQUE` is how required test 11 passes. Pressing Pay twice sends the same
-client-generated command id twice; the second insert violates the constraint and the
-hub returns the first result. One payment, at the database level, not in a UI guard
-that a double-tap can beat.
+Two constraints, because the review showed one was not enough.
+
+`command_id UNIQUE` catches a **replay of the same command** — a double-tap that sends
+one command id twice. The second insert violates the constraint and the hub returns the
+first result rather than an error.
+
+`UNIQUE (order_id)` catches the case the first draft missed: a **different** command id
+for the same order. The tablet reloads after payment, resumes the order, and staff press
+Pay again — a fresh id, so the first constraint does nothing, and without the second a
+customer is charged twice. That reload is an explicitly supported scenario, so it was
+not a hypothetical.
+
+Note that the single-threaded nature of `better-sqlite3` means two "concurrent" posts
+serialise anyway. The genuine race is the second tap landing *during* the several-second
+fiscal round trip, which is why `command_log` has an `in_flight` status (§9) rather than
+requiring a response that does not exist yet.
 
 ---
 
@@ -197,23 +215,37 @@ CREATE TABLE fiscal_receipt (
   id                  TEXT PRIMARY KEY,
   order_id            TEXT NOT NULL UNIQUE REFERENCES "order"(id),
   payment_id          TEXT NOT NULL REFERENCES payment(id),
-  state               TEXT NOT NULL,    -- see 02-fiscal-receipt-states.md
-  sale_uuid           TEXT NOT NULL UNIQUE,  -- sent to the driver as `uuid`
-
-  -- The recovery evidence. Read BEFORE sending. This is the whole mechanism.
-  number_before       INTEGER,          -- currentReceiptNumber before we sent
-  z_number_before     INTEGER,          -- currentZNumber before we sent
-  number_after        INTEGER,          -- what the device reported afterwards
-  z_number_after      INTEGER,
+  state               TEXT NOT NULL CHECK (state IN (
+                        'payment_captured','pending','pending_blocked','sent',
+                        'printed','failed','unknown','needs_human')),
 
   device_receipt_no   INTEGER,          -- the legal receipt number, once known
   printed_at          INTEGER,
-  last_error          TEXT,
-  attempts            INTEGER NOT NULL DEFAULT 0,
   resolved_by         TEXT REFERENCES staff(id),   -- who settled a needs_human case
   resolution_note     TEXT,
   created_at          INTEGER NOT NULL,
   updated_at          INTEGER NOT NULL
+);
+
+-- One row per TRANSMISSION ATTEMPT. The evidence lives here, not on the receipt,
+-- because every attempt needs its own baseline and its own uuid.
+CREATE TABLE fiscal_attempt (
+  id                  TEXT PRIMARY KEY,
+  receipt_id          TEXT NOT NULL REFERENCES fiscal_receipt(id),
+  attempt_no          INTEGER NOT NULL,
+  attempt_uuid        TEXT NOT NULL UNIQUE,  -- sent to the driver as `uuid`
+
+  -- Committed BEFORE the POST leaves the hub. See 02 §4 invariant 1.
+  number_before       INTEGER,          -- currentReceiptNumber before we sent
+  z_number_before     INTEGER,          -- currentZNumber before we sent
+  committed_at        INTEGER NOT NULL, -- when the above was durably written
+  transmitted_at      INTEGER,          -- when the POST actually went out
+
+  number_after        INTEGER,          -- what the device reported afterwards
+  z_number_after      INTEGER,
+  outcome             TEXT,             -- printed | failed | unknown | needs_human
+  last_error          TEXT,
+  UNIQUE (receipt_id, attempt_no)
 );
 ```
 
@@ -224,7 +256,16 @@ comparing receipt numbers across a Z boundary is meaningless, and the system mus
 that and refuse to conclude. The state machine is in
 [`02-fiscal-receipt-states.md`](02-fiscal-receipt-states.md).
 
-`attempts` exists to be *looked at*, not to drive an automatic retry loop.
+**The evidence moved onto `fiscal_attempt` after the Phase 0 review.** The first draft
+put one `sale_uuid` and one baseline on the receipt row, which meant every retry reused
+the same uuid. Two `executate/` entries would then carry the same id, and the
+corroboration step had no defined behaviour for that — it would have picked one and
+recorded it as *the* legal receipt number, hiding a genuine double print. One row per
+attempt makes a double print **detectable**.
+
+`committed_at` versus `transmitted_at` is not bookkeeping. Invariant 1 of the state
+machine requires the baseline to be durably written *before* the POST leaves the hub,
+and these two columns are how a test proves the ordering actually held.
 
 ---
 
@@ -242,12 +283,16 @@ CREATE TABLE ticket (
   printed_at      INTEGER            -- the optional paper drinks ticket
 );
 
-CREATE TABLE ticket_event (          -- append-only; drives SSE replay
-  id              TEXT PRIMARY KEY,
-  ticket_id       TEXT NOT NULL REFERENCES ticket(id),
-  seq             INTEGER NOT NULL,  -- monotonic across the shop; the SSE event id
-  from_state      TEXT,
-  to_state        TEXT NOT NULL,
+-- ONE append-only stream for the whole shop. Not just tickets: receipt state
+-- changes, sold-out toggles, price changes and order events all land here, because
+-- a reconnecting device has exactly one cursor and must be able to catch up on
+-- everything it missed, not only on tickets.
+CREATE TABLE shop_event (
+  seq             INTEGER PRIMARY KEY AUTOINCREMENT,  -- the resume cursor
+  shop_id         TEXT NOT NULL REFERENCES shop(id),
+  kind            TEXT NOT NULL,   -- ticket.* | receipt.* | product.* | order.*
+  subject_id      TEXT NOT NULL,
+  payload_json    TEXT NOT NULL,   -- MUST NOT contain customer_name (rule 16)
   by_staff        TEXT REFERENCES staff(id),
   at              INTEGER NOT NULL,
   command_id      TEXT UNIQUE REFERENCES command_log(id)
@@ -259,8 +304,14 @@ CREATE TABLE ticket_event (          -- append-only; drives SSE replay
 work: two minutes offline, reconnect, replay from the last seq seen, nothing missed and
 nothing repeated.
 
-A ticket is created **only after the receipt resolves successfully**, which is why a
-failed sale never reaches the machine.
+A ticket is created **when payment is captured**, not when the receipt resolves.
+
+The first draft had this the other way round and the review was right to call it a
+defect: a paper jam would have meant the drink never reached the person making it. The
+customer has paid and is standing there. A fiscal fault must not become a
+drink-production outage — see [`02-fiscal-receipt-states.md`](02-fiscal-receipt-states.md)
+§6. The two tracks rejoin at end of day, which cannot close while a receipt is
+unresolved.
 
 ---
 
@@ -270,6 +321,8 @@ failed sale never reaches the machine.
 CREATE TABLE business_day (
   id              TEXT PRIMARY KEY,
   shop_id         TEXT NOT NULL REFERENCES shop(id),
+  business_date   TEXT NOT NULL,       -- 'YYYY-MM-DD', LOCAL shop date.
+                                       -- This is what VAT rates resolve against.
   opened_at       INTEGER NOT NULL,
   closed_at       INTEGER,
   z_report_number INTEGER,            -- from the fiscal device
@@ -282,8 +335,32 @@ The business day is closed by the Z-report on the fiscal device, not by a clock.
 device's own totals are stored verbatim so that end-of-day reconciliation compares our
 numbers against *the device's*, not against our own arithmetic restated.
 
-**Closing the day nulls every `order.customer_name` for that day.** That is rule 16, and
-it is a database operation, not a policy someone has to remember.
+### Rule 16 — where customer names actually live
+
+The first draft said closing the day nulls `order.customer_name` and treated that as
+the whole of rule 16. **The review found that wrong**, and it was: the name is also
+written into `command_log.response_json` (retained deliberately, and replayed verbatim),
+into `audit_log.before_json` / `after_json`, into `undoable_action.inverse_json`, and
+into any `shop_event` payload that carries an order. Nulling one column would have left
+names in the live database and in thirty days of USB-mirrored backups, while the tests
+asserting their absence passed — because the tests checked the `order` table.
+
+The corrected rule: **the customer name exists in exactly one column, and nowhere else,
+ever.**
+
+- `order.customer_name` is the only column permitted to hold it.
+- Every JSON payload — `command_log`, `audit_log`, `undoable_action`, `shop_event`,
+  `outbox` — is built through a **field allowlist**. A key not on the list is dropped.
+  This is not a scanner looking for name-shaped strings, which the review correctly
+  pointed out is not implementable: a Romanian first name is indistinguishable by
+  pattern from a product name or a note.
+- Closing the business day nulls `order.customer_name` for that day **and** purges
+  expired `undoable_action` rows.
+- The logger redacts the field by name at the sink, so it cannot reach a log file even
+  if something upstream is careless.
+
+The allowlist is the enforceable mechanism; the nulling is the cleanup. Both are tested,
+and the test asserts absence across *every* table, not just `order`.
 
 ---
 
@@ -332,8 +409,10 @@ CREATE TABLE command_log (
   staff_id      TEXT REFERENCES staff(id),
   kind          TEXT NOT NULL,
   request_hash  TEXT NOT NULL,        -- guards against id reuse with a different body
-  response_json TEXT NOT NULL,        -- replayed verbatim on a duplicate
-  received_at   INTEGER NOT NULL
+  status        TEXT NOT NULL CHECK (status IN ('in_flight','complete')),
+  response_json TEXT,                 -- NULL while in_flight; replayed when complete
+  received_at   INTEGER NOT NULL,
+  completed_at  INTEGER
 );
 
 -- Rule 17.
@@ -347,8 +426,8 @@ CREATE TABLE audit_log (
                                       -- | vat_change | pin_change | pairing | restore
   subject_type  TEXT NOT NULL,
   subject_id    TEXT NOT NULL,
-  before_json   TEXT,
-  after_json    TEXT,
+  before_json   TEXT,                 -- redacted: never contains customer_name
+  after_json    TEXT,                 -- redacted: never contains customer_name
   reason        TEXT
 );
 
@@ -366,6 +445,14 @@ CREATE TABLE outbox (
 `request_hash` matters more than it looks. Replaying a command id is meant to be
 harmless; replaying a command id with a *different body* is a bug or an attack, and the
 hub rejects it rather than quietly returning the old answer.
+
+**`status` and a nullable `response_json` are a review fix.** The first draft made
+`response_json` `NOT NULL`, which is impossible for a payment: rule 6 requires the
+command to be committed *before* the fiscal device is contacted, so at commit time the
+real response does not exist yet. The row is written `in_flight`, and a duplicate
+arriving during the fiscal round trip is told the command is still in progress — which
+is the truth — rather than being handed a placeholder or an error. It completes when the
+outcome is known.
 
 `audit_log` rows are written **in the same transaction** as the change they describe.
 An audit log that can be written separately is an audit log that can be missing.
@@ -391,7 +478,7 @@ CREATE TABLE undoable_action (
   order_id        TEXT NOT NULL REFERENCES "order"(id),
   command_id      TEXT NOT NULL REFERENCES command_log(id),
   kind            TEXT NOT NULL,      -- remove_line | clear_order | repeat_last
-  inverse_json    TEXT NOT NULL,      -- what to do to reverse exactly this
+  inverse_json    TEXT NOT NULL,      -- redacted: never contains customer_name
   affected_lines  TEXT NOT NULL,      -- JSON array of order_line ids
   created_at      INTEGER NOT NULL,
   expires_at      INTEGER NOT NULL,
@@ -399,22 +486,97 @@ CREATE TABLE undoable_action (
 );
 ```
 
-Undo targets a specific `undoable_action` by id. Before applying the inverse the hub
-checks that no later action has touched any id in `affected_lines`; if one has, the
-undo is refused with an explanation rather than applied destructively. Actions are
-identified, not positional, so "remove item, add another, undo the removal" restores
-the removed line and leaves the added one alone — required test 3.
+Undo targets a specific `undoable_action` by id — identified, not positional. Before
+applying the inverse the hub checks, in order:
+
+1. **The order is still `draft`.** If it has been paid, undo is refused outright.
+   The first draft's only check was "has a later action touched `affected_lines`",
+   which the review correctly showed would *permit* undo on a paid order — taking
+   payment touches the `payment` and `order` rows, not any line id. That would have
+   broken rule 4 through the front door.
+2. **The action has not expired and has not already been undone.**
+3. **No later action has touched any id in `affected_lines`.**
+
+Restoring a removed line **reuses its original `order_line.id`**, so the restore is an
+identity operation rather than an insert. This matters for test 3c: if the same drink
+was manually re-added after the removal, the restore must merge back into one line at
+the right quantity, not create a second line that happens to look the same. Merging is
+by line identity plus an options fingerprint, decided on the hub.
+
+So:
+- 3a — remove A, add B, undo → A restored, B untouched.
+- 3b — remove A, remove B, undo the *first* → A returns, B stays removed. Two
+  independent `undoable_action` rows; there is no single undo slot to overwrite, which
+  is the prototype's actual bug.
+- 3c — remove A, re-add A, undo → one line of A at the merged quantity.
+- 3d — remove A, pay, undo → refused by check 1.
 
 ---
 
-## 11. Indexes
+## 11. Append-only enforcement — rule 4
+
+The architecture's first draft claimed this was enforced by "no `UPDATE`/`DELETE`
+grants on finished sales". **SQLite has no GRANT system**, no per-table privileges, and
+the hub is a single `better-sqlite3` process with full write access. The claim was
+simply false, and both reviewers caught it. Application-layer checks alone are not what
+rule 4 asks for — the point of an append-only money record is that it survives a
+well-meaning change six months from now.
+
+The enforceable mechanism in SQLite is triggers:
+
+```sql
+CREATE TRIGGER payment_is_immutable
+BEFORE UPDATE ON payment
+BEGIN
+  SELECT RAISE(ABORT, 'payment rows are immutable (rule 4)');
+END;
+
+CREATE TRIGGER payment_no_delete
+BEFORE DELETE ON payment
+BEGIN
+  SELECT RAISE(ABORT, 'payment rows cannot be deleted (rule 4)');
+END;
+
+-- Order lines freeze once the order leaves draft.
+CREATE TRIGGER order_line_frozen_after_payment
+BEFORE UPDATE ON order_line
+WHEN (SELECT state FROM "order" WHERE id = OLD.order_id) <> 'draft'
+BEGIN
+  SELECT RAISE(ABORT, 'lines of a paid order are immutable (rule 4)');
+END;
+
+-- A printed receipt is final.
+CREATE TRIGGER fiscal_receipt_printed_is_final
+BEFORE UPDATE ON fiscal_receipt
+WHEN OLD.state = 'printed' AND NEW.state <> 'printed'
+BEGIN
+  SELECT RAISE(ABORT, 'a printed receipt cannot change state');
+END;
+
+-- Audit and event history are append-only, full stop.
+CREATE TRIGGER audit_log_append_only
+BEFORE UPDATE ON audit_log
+BEGIN SELECT RAISE(ABORT, 'audit_log is append-only (rule 17)'); END;
+```
+
+Corrections are new linked rows carrying the staff member and the reason, never edits
+— which is rule 4 as written. The refund side of this is **not built** until the
+accountant confirms the procedure.
+
+The test for this calls `UPDATE` directly against the database, bypassing every route,
+and asserts it aborts. A test that only exercises the routes proves nothing about the
+invariant.
+
+---
+
+## 12. Indexes
 
 ```sql
 CREATE INDEX idx_order_day       ON "order"(shop_id, business_day_id, order_number);
 CREATE INDEX idx_line_order      ON order_line(order_id);
 CREATE INDEX idx_receipt_state   ON fiscal_receipt(state) WHERE state NOT IN ('printed');
 CREATE INDEX idx_ticket_state    ON ticket(state) WHERE state <> 'collected';
-CREATE INDEX idx_event_seq       ON ticket_event(seq);
+CREATE INDEX idx_event_shop      ON shop_event(shop_id, seq);
 CREATE INDEX idx_audit_at        ON audit_log(shop_id, at);
 CREATE INDEX idx_outbox_unsent   ON outbox(seq) WHERE sent_at IS NULL;
 ```

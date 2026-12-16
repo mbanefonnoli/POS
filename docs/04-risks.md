@@ -55,10 +55,19 @@ The thing the whole design exists to prevent. The modelled paths are covered; th
 is an unmodelled one — a well-meaning retry added later, a queue that redelivers, an
 operator tapping something twice on a screen built in a hurry in Phase 4.
 
-*Mitigation:* `fiscal_receipt.order_id` is `UNIQUE`, so the database refuses a second
-receipt record for one order regardless of what the code above it believes. `printed`
-is terminal with no outbound edge. The simulator counts its own prints and the tests
-assert that count, which catches a double send even if the state machine looks right.
+*Mitigation, corrected after review:* my first draft claimed `fiscal_receipt.order_id
+UNIQUE` made this database-guaranteed. **That was false reassurance.** The constraint
+prevents a second receipt *row*; every retry in the design reuses the same row, so it is
+never consulted on the dangerous path, and two legal receipts could exist against one
+valid row. No database constraint can prevent a second `POST`.
+
+What actually guards it: the receipt state machine's invariant 1 (the `sent` state is
+committed before transmission, closing the crash window), invariant 4 (no edge from
+`unknown` to `sent`), `printed` being terminal, and a fresh `attempt_uuid` per attempt
+so that a double print is at least **detectable** in reconciliation rather than
+invisible. Simulator print-count assertions catch regressions in development only —
+they do not run in production. This risk is guarded by design discipline, not by the
+database, and saying otherwise would have discouraged the scrutiny it needs.
 
 ### R5. VAT set up wrong
 **Likelihood: medium · Impact: severe**
@@ -83,11 +92,21 @@ accountant, and a product cannot be sold without a group. Listed for the account
 One mini PC runs the hub, the database and the fiscal driver. If it dies mid-morning,
 the shop cannot sell through this system at all.
 
-*Mitigation:* UPS; nightly `VACUUM INTO` backups mirrored to a USB stick in the shop;
-a rehearsed restore (required test 13). The honest fallback during the pilot is the
-existing till, which is exactly why the brief's Phase 6 "run beside the current till"
-plan matters. Accepting this risk is reasonable for one shop; a warm spare is the
-obvious later answer if the pilot shows the exposure is real.
+*Mitigation:* UPS; `VACUUM INTO` backups **every 15 minutes during trading**, plus
+after the Z-report and nightly, mirrored to a USB stick in the shop; a rehearsed restore
+(required test 13).
+
+The 15-minute cadence is a review fix. My first draft backed up nightly and at
+Z-report only, so a failure at 11:00 would have lost the whole morning's orders,
+payments and receipt records — **while the fiscal device had already issued those
+receipts legally**, leaving the shop's records and the fiscal record permanently out of
+step. A restored database would also carry a receipt-number baseline a day behind the
+device, undermining the `number_before` evidence the recovery algorithm depends on.
+Restoring yesterday does not reconstruct today for the accountant.
+
+The fallback during the pilot is the existing till, which is why Phase 6's "run beside
+the current till" plan matters. A warm spare is the obvious answer if the pilot shows
+the exposure is real.
 
 ### R7. Wi-Fi in the shop is unreliable
 **Likelihood: medium · Impact: high**
@@ -95,21 +114,39 @@ obvious later answer if the pilot shows the exposure is real.
 Everything degrades gracefully *except* the counter, which cannot sell if it cannot
 reach the hub.
 
-*Mitigation:* wire the counter tablet if it has an Ethernet option, or at minimum put
-the access point where the counter is. SSE reconnects on its own and the device outbox
-covers brief gaps. Required test 10 proves the barista side; the counter side needs
-the same treatment and a visible connection state that is never silently optimistic.
+*Mitigation, corrected after review:* my first draft listed mitigations that all
+addressed the **barista** side while the risk statement says the **counter** is what
+fails — and nothing there actually helped it. Order numbers come from the hub (rule 10),
+availability is checked on the hub (rule 13), and payment and receipt both require the
+hub, so a counter that cannot reach the hub cannot sell, full stop. "Wire the tablet"
+is not available on the iPad/Android devices the rest of the docs assume.
+
+Honest position: **a Wi-Fi drop stops the shop selling, and the design does not prevent
+that.** What can be done is to make it short and visible — a dedicated access point
+within sight of the counter, on the UPS; the counter showing its connection state
+plainly and never optimistically; the open order surviving in the database so nothing is
+lost when it returns. A genuinely offline-capable counter would mean devices allocating
+order numbers and checking availability locally, which breaks rules 10 and 13. **I do
+not recommend it, and the owner should know the exposure rather than be told it is
+mitigated.** A wired counter terminal instead of a tablet would remove this risk
+entirely and is worth considering.
 
 ### R8. Tablets update themselves and break something
 **Likelihood: medium · Impact: medium**
 
-An OS or browser update lands overnight and the PWA behaves differently, or the
-private CA stops being trusted, or kiosk mode exits.
+An OS or browser update lands overnight and the screen behaves differently, or kiosk
+mode exits.
 
 *Mitigation:* pin tablet OS updates to a known schedule outside service hours. Keep a
 third device as a cold spare. Avoid anything exotic in the frontend — this is a reason
-to keep the stack boring. The private CA choice (architecture §4.1) is more exposed to
-this than a public certificate would be, which is the main argument against it.
+to keep the stack boring. Moving from a private CA to a public certificate
+(architecture §4.1) removes the largest part of this risk, since nothing depends on a
+device-local trust store surviving an update.
+
+Related and unavoidable: **kiosk mode does not survive a reboot** on either platform —
+iOS Guided Access is cleared by a restart, Android screen pinning by a reboot. The
+mechanisms that do survive need MDM. Opening the tablets is therefore a manual step in
+the morning routine and belongs in the staff guide.
 
 ### R9. Phase 5 leaks customer names to the cloud
 **Likelihood: low · Impact: high**
@@ -117,9 +154,16 @@ this than a public certificate would be, which is the main argument against it.
 Rule 16 is absolute, and an outbox is exactly the mechanism that would break it by
 accident — someone adds a field to a payload six months from now.
 
-*Mitigation:* a test that scans every `outbox` row for anything name-shaped and fails
-the build. Recommending the cloud tier be deferred entirely (architecture §2) removes
-most of this risk for now.
+*Mitigation, corrected after review:* my first draft proposed "a test that scans every
+`outbox` row for anything name-shaped". **That is not implementable** — a Romanian first
+name is indistinguishable by pattern from a product name, a note or a staff label, so
+the scanner would either miss real leaks or fail the build constantly.
+
+The enforceable version is a **field allowlist**: every outbox payload is constructed by
+copying explicitly permitted keys, and any key not on the list is dropped rather than
+inspected. The test asserts the allowlist, not the contents. The review also showed this
+leak was wider than the outbox — see risk R18. Deferring the cloud tier (architecture
+§2) removes most of the remaining exposure for now.
 
 ---
 
@@ -169,6 +213,51 @@ labelled as such at the top of each document. `/code-review:code-review` stands 
 phase ends. The Impeccable and frontend-design steps are unaffected and all six
 Impeccable modes the brief names are present. **Phase 6's `deploy-checklist` and
 `documentation` steps will hit the same wall** and need the same decision then.
+
+---
+
+### R18. Customer names leak into places nobody thought of
+**Likelihood: was certain in the first draft · Impact: medium**
+
+The Phase 0 review found that my first data model wrote the customer name into
+`command_log.response_json`, `audit_log`, `undoable_action.inverse_json` and event
+payloads, while rule 16 compliance was defined as nulling a single column — and the
+tests asserting compliance checked only that column. Names would have persisted
+indefinitely in the live database and in every backup, with a green test suite.
+
+*Mitigation:* a field allowlist on every JSON payload, redaction at the log sink, and a
+test that asserts absence across **every** table rather than `order`. Fixed in data
+model §7. Recorded here because the shape of the mistake — a privacy rule enforced in
+one place while the data travels through five — is one to watch for again in Phase 5.
+
+### R19. The barista screen comes back silent
+**Likelihood: high · Impact: medium**
+
+"Sound on new orders" is a brief requirement with a real platform blocker that no part
+of my first draft addressed. Browsers will not play audio without a prior user gesture,
+a suspended `AudioContext` does not resume by itself after a reload, and an iPad's
+hardware mute switch silences Web Audio entirely. After exactly the events architecture
+§4.2 plans for — power cut, reboot, re-pinning the kiosk — the screen can come back
+visually perfect and permanently mute, and the barista discovers it by missing orders.
+
+*Mitigation:* the prototype already has the right pattern and it should be carried over
+deliberately — an explicit "Turn sound on" control with a visible pressed state, so the
+screen can never look armed while silently muted. The state is restored on load and the
+control is prominent when sound is off. A test asserts the control survives a reload.
+Staff guide: checking the sound is part of opening up. **The hardware mute switch cannot
+be detected from a web page at all**, which is worth knowing before relying on sound as
+the only signal — the late warning after five minutes is the visual backstop.
+
+### R20. A fiscal fault stops drinks being made
+**Likelihood: was certain in the first draft · Impact: medium**
+
+My first data model created the barista ticket only after the receipt resolved
+successfully, so a paper jam would have meant a paid customer's drink never reached the
+person making it — contradicting the brief's "one device must also be able to do
+everything" and the system's own "the payment is safe, keep going" posture.
+
+*Mitigation:* fixed. The ticket is created at `payment_captured`; the receipt resolves
+on its own track. See `02-fiscal-receipt-states.md` §6.
 
 ---
 

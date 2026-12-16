@@ -7,7 +7,7 @@ The brief's own warning is the organising principle of this document:
 > A clean automated design check does not prove that the logic is right. The tests
 > below do.
 
-So the thirteen required tests are not a checklist appended to the work — they are the
+So the required tests are not a checklist appended to the work — they are the
 acceptance criteria, each one owned by a phase, each one automated, each one named in
 the code so a failure says which rule broke.
 
@@ -31,7 +31,9 @@ met without a browser — and it is the only heavy one I intend to add.
 
 ---
 
-## 2. The thirteen required tests
+## 2. The required tests
+
+Thirteen from the brief, plus the browser pass it also requires, numbered 14 here.
 
 Each gets a test named exactly as below so that a CI failure is self-explaining.
 
@@ -110,8 +112,15 @@ sequence allocated inside the sale transaction.
 ### 9. Unplug the internet — ordering, payment, receipt and barista queue all keep working
 
 **Layer:** device + fiscal. **Phase:** 3.
-Block all egress except the shop subnet, then run a full sale end to end including the
-barista queue.
+Run a full sale end to end, including the barista queue, with egress cut. Cut it **two
+ways**, because they fail differently:
+
+- **9a — reject.** Connections fail in milliseconds. The benign version.
+- **9b — black-hole.** Packets are dropped silently, so any residual external request
+  hangs for the full connect timeout. This is what "internet from the street, which
+  drops" actually does, and a selling screen with a leftover external dependency passes
+  9a while freezing for tens of seconds in 9b.
+
 This is also a **standing architectural test**: a CI check fails the build if any
 selling-screen bundle references an external host. The prototype breaks this today at
 line 5 — it loads Gabarito from Google Fonts — and its live queue goes through a cloud
@@ -121,18 +130,38 @@ design, and this test keeps them fixed.
 ### 10. Disconnect the barista device for two minutes — it catches up with nothing missing or repeated
 
 **Layer:** device. **Phase:** 3.
-Sever the SSE stream, run several orders and state changes, reconnect. Assert the
-device replays from `Last-Event-ID` and converges exactly: every event once, in order.
-Then the nastier variant — disconnect *while* the barista taps "Mark ready" — and
-assert the command replays idempotently rather than double-applying.
+My first version of this test would have passed while the real failure went
+undetected, because it only exercised `EventSource`'s in-memory reconnect. The device
+now persists its own cursor (architecture §2), so the test must break the cursor's
+storage, not just the socket:
+
+- **10a** — sever the stream, run several orders and state changes, reconnect. Every
+  event applied exactly once, in order.
+- **10b** — **reload the page** during the gap, which is what a sleeping or evicted
+  tablet actually does. Assert the cursor is read back from `localStorage` and replay
+  still converges. This is the case `Last-Event-ID` cannot survive.
+- **10c** — disconnect *while* the barista taps "Mark ready". Assert the command
+  replays idempotently rather than double-applying.
+- **10d** — reconnect with a cursor older than the retained window. Assert a full
+  state resync, not a partial replay.
+- **10e** — the hub returns 503 mid-stream during a version swap. Assert the device
+  reconnects rather than going permanently silent.
+- **10f** — the same gap on the **counter**, asserting it catches up on receipt-state
+  and sold-out changes, not only tickets.
 
 ### 11. Press Pay twice quickly — one payment is recorded
 
 **Layer:** hub integration + browser. **Phase:** 2.
-Two identical `POST`s with the same client command id, issued concurrently. Assert one
-`payment` row, one fiscal receipt, and that the second request returns the *first*
-response rather than an error. Then the same thing through a real double-tap in
-Playwright. Rule 9.
+- **11a** — two identical `POST`s, same command id. One `payment` row; the second
+  request gets the first response.
+- **11b** — the second tap lands **during the fiscal round trip**, when no response
+  exists yet. Assert the duplicate is told the command is in flight — the truth — and
+  that no second payment or second transmission occurs. This is the real race; `11a`
+  serialises harmlessly in `better-sqlite3` and proves less than it looks.
+- **11c** — the tablet reloads after payment, the order resumes, staff press Pay again
+  with a **fresh** command id. Assert `UNIQUE (order_id)` rejects it. Without this the
+  customer is charged twice and `command_id UNIQUE` does nothing.
+- **11d** — a real double-tap in Playwright.
 
 ### 12. A staff PIN cannot change a price, even by calling the hub directly
 
@@ -180,8 +209,14 @@ Not padding — each covers a rule that would otherwise be unguarded.
 | A VAT rate change with a future start date does not affect today's sales, and applies on the day it starts | 2 |
 | A finished sale cannot be updated or deleted through any route | 4 |
 | Nothing the system prints is labelled a fiscal receipt — asserted on the drinks ticket template, in both languages | 5 |
-| **No customer name ever appears in an `outbox` row or in any log line** | 16 |
-| Closing the business day nulls every customer name for that day | 16 |
+| **No customer name appears in ANY table but `order.customer_name`** — asserted across `command_log`, `audit_log`, `undoable_action`, `shop_event` and `outbox`, by field allowlist rather than by pattern-matching for name-shaped strings | 16 |
+| Closing the business day nulls every customer name for that day **and** purges expired `undoable_action` rows | 16 |
+| A restored backup from a closed day contains no customer name in any table | 16 |
+| The barista sound survives a page reload and a device reboot: the "Turn sound on" control is present, its state is restored, and the screen never looks armed while silently muted | brief |
+| A ticket reaches the barista queue when the receipt is `needs_human` — a fiscal fault must not stop drinks being made | brief |
+| `fiscal_attempt.committed_at` precedes `transmitted_at` for every attempt — the write-ordering invariant, asserted from the data rather than trusted | 02 §4 inv. 1 |
+| A busy (HTTP 400) response received while `sent` moves to `unknown`, never to a resend | 7 |
+| A sale is never transmitted with a null `number_before` | 7 |
 | Every price change, void and failed receipt writes an `audit_log` row in the same transaction | 17 |
 | A paired device's token can be revoked and is then refused | 15 |
 | PIN lockout after repeated wrong attempts, with backoff | 14 |

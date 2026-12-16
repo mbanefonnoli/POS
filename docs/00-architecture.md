@@ -138,13 +138,39 @@ system of record.
 
 ### Three places I would keep it simpler than the words imply
 
-**Use Server-Sent Events, not WebSockets or a sync framework.** Devices are one hop
-from the hub on the shop's own LAN. The traffic is overwhelmingly hub → device. SSE
-gives automatic reconnection and `Last-Event-ID` replay in the browser with no library,
-which is *exactly* required test 10 — disconnect the barista for two minutes, catch up
-with nothing missing and nothing repeated. Commands go the other way as ordinary
-idempotent `POST`s. No bidirectional sync engine, no CRDT, no offline-first database on
-the tablet.
+**Use Server-Sent Events, with our own cursor — not the browser's.** Devices are one
+hop from the hub on the shop's own LAN and the traffic is overwhelmingly hub → device,
+so SSE is the right transport. But my first draft leaned on `EventSource`'s built-in
+`Last-Event-ID` replay, and **the review showed that does not survive the failure this
+system actually has.** Three facts, all correct:
+
+- `Last-Event-ID` lives inside the live `EventSource` object and is sent only on the
+  browser's *own* automatic reconnect. **A page reload loses it** — and a reload is the
+  normal outcome of a tablet sleeping, being evicted under memory pressure, or being
+  power-cycled. Test 10 as I first wrote it would have passed while the real two-minute
+  gap silently resumed from "now".
+- `EventSource` stops **permanently** on any non-2xx response or wrong content type. A
+  hub returning 503 during the §4.4 version swap would leave the barista screen dead
+  and silent rather than reconnecting.
+- `EventSource` cannot set an `Authorization` header, so rule 15's paired-device token
+  cannot travel that way.
+
+Corrected design:
+
+- **The device persists its own cursor** — the last `shop_event.seq` it has applied —
+  in `localStorage`, and passes it as `GET /events?since=<seq>&token=<...>`. Replay is
+  ours, not the browser's, and it survives a reload, a reboot and a flat battery.
+- **One `shop_event` stream for the whole shop**, not a ticket-only stream. A single
+  cursor can only replay one sequence, and a reconnecting *counter* needs receipt-state
+  and sold-out changes, not just tickets. My first draft sequenced only ticket events,
+  which would have left the counter silently stale — the counter half of rule 8.
+- **A reconnect with an unknown or too-old cursor triggers a full state resync**, not a
+  partial replay.
+- The hub never returns a non-2xx on `/events` for a transient condition; during a
+  version swap it holds the connection rather than refusing it.
+
+Commands go the other way as ordinary idempotent `POST`s. Still no bidirectional sync
+engine, no CRDT, no offline-first database on the tablet.
 
 **One process, not services.** The hub is a single Node process: HTTP, SSE, SQLite in
 WAL mode, and the fiscal adapter. A coffee shop's peak is a few orders a minute.
@@ -198,30 +224,53 @@ No dependency enters without a reason tied to a rule or a phase.
 
 ### 4.1 Secure access from tablets on the local network
 
-The constraint that decides this: **the shop must be able to sell with no internet**,
-so the certificate story cannot depend on reaching anything at sale time, or at
-renewal time either, if renewal failure could ever block a sale.
+> **This recommendation reversed after the Phase 0 review.** My first draft proposed a
+> private CA installed on each tablet during pairing. The review showed that does not
+> work, and it was right. Both findings are worth stating because they rule out the
+> obvious approach.
 
-**Recommendation: a long-lived private CA, installed on each tablet during pairing.**
-The hub generates its own CA once at install, issues itself a leaf certificate for a
-stable name and LAN IP, and the pairing flow (rule 15) installs the CA on the device as
-one of its steps. Ten-year CA, leaf renewed automatically by the hub. No internet, ever,
-in either path.
+**Why a private CA fails here.** No web page can install a trust anchor — on iOS the
+user downloads a `.mobileconfig`, installs it in Settings, and then *separately* enables
+it under Settings → General → About → Certificate Trust Settings, a second step that is
+very easy to miss. On Android the CA is installed from Settings and requires a screen
+lock to be configured first. So "the pairing flow installs the CA" was not achievable,
+and pairing could not be the self-contained flow rule 15 describes.
 
-The alternative — a real public certificate for something like `pos.shopname.ro`
-resolving to a private address, via Let's Encrypt DNS-01 — is tempting because it needs
-no device trust store changes. I am recommending against it as the primary: it makes a
-selling-path dependency out of a renewal that happens over the street, and a certificate
-that expires on a Monday morning is a very bad failure. Worth revisiting if tablet MDM
-makes CA installation painful.
+**Worse, the fallback did not exist.** My first draft declared that an untrusted
+certificate must never stop a sale, with the implied escape being that staff click
+through the browser warning. But a page served with a certificate error **is not a
+secure context**: service workers will not register, and an installed PWA breaks rather
+than warning. The stated non-negotiable was unachievable with the mechanism I had
+chosen, which is the worst kind of specification error — a safety claim with nothing
+behind it.
 
-**Non-negotiable either way:** an expired or untrusted certificate must never be the
-reason a sale cannot be taken. The pilot plan must include what staff do if the browser
-shows a warning.
+**Recommendation: a real public certificate, via DNS-01.** A domain the owner controls,
+with a record resolving to the hub's fixed LAN address, and a certificate from Let's
+Encrypt issued over DNS-01 — which never requires the hub to be reachable from the
+internet, only to reach DNS at renewal time. Tablets trust it with no configuration at
+all, and pairing becomes a genuinely self-contained flow.
+
+Handling the renewal dependency, which was my original objection to this approach:
+
+- Certificates last 90 days and renewal starts at 30 days remaining. There is a month
+  of slack before anything is at risk.
+- The hub alerts the owner on the end-of-day screen from the first failed renewal, and
+  escalates daily. A certificate never expires silently.
+- If renewal has genuinely failed for 30 days, the hub falls back to serving plain HTTP
+  on the LAN rather than serving a broken certificate — selling continues, the owner
+  gets a prominent warning, and the failure is loud rather than fatal.
+
+That fallback is the honest answer to "never block a sale", and it only works because
+the design does not depend on service workers (see §4.2).
+
+This requires the owner to have a domain and DNS control — added to the open questions.
+If they have neither, the fallback position is plain HTTP on an isolated LAN with no
+service worker, which is secure in the sense that matters here but does not satisfy the
+brief's HTTPS requirement, and the owner would need to accept that explicitly.
 
 ### 4.2 Starting automatically after a power cut
 
-Four layers, because any one of them alone leaves a hole:
+Five layers, because any one alone leaves a hole. Layer 5 is a review fix.
 
 1. **BIOS: "Restore on AC power loss" set to Power On.** Without this the mini PC simply
    stays off and nothing else matters.
@@ -229,21 +278,55 @@ Four layers, because any one of them alone leaves a hole:
    restart. Not a user-session scheduled task — nobody is logged in at 06:00.
 3. **A UPS** sized for a clean shutdown, with the fiscal device on it too. This is as
    much about not corrupting the fiscal device mid-receipt as about the PC.
-4. **The tablets** run the PWA pinned in kiosk/guided-access mode so that powering on
-   lands on the counter screen with no navigation.
+4. **The tablets** open the counter screen on boot.
+5. **The fiscal driver must come up too, and must be verified before trading.**
 
-And then rule 8: after a restart, unfinished sales come back on screen at the correct
-step. That is a property of the data model, not of the startup script, and it is
-specified in [`02-fiscal-receipt-states.md`](02-fiscal-receipt-states.md).
+Layer 5 is the one my first draft missed entirely, and it is the most dangerous
+omission in it. DxPrint is a separate Windows product. If it is a tray application
+rather than a service it needs a logged-in session, and a hub running as a service in
+Session 0 cannot launch or interact with it. The failure mode is precisely wrong:
+**the hub comes up healthy, accepts orders, and captures payments — rule 6 commits the
+payment before contacting the device — and only then discovers no receipt can be
+issued.**
+
+So:
+
+- The driver's startup mode is a question for the distributor before purchase, now in
+  the open questions. If it cannot run headless as a service, the hub cannot run as a
+  service either and both must start in an auto-logon session instead.
+- **The hub runs a fiscal readiness check at startup and refuses to accept the first
+  sale of the day until it passes.** A shop that cannot issue receipts should discover
+  that at 06:05 with no customer present, not at 07:30 holding someone's money.
+
+On the tablets, note that **kiosk mode does not survive a reboot**: iOS Guided Access is
+cleared by a restart and Android screen pinning is cleared by a reboot. After exactly
+the power cut this section exists to handle, every tablet boots to a lock screen and
+must be unlocked by hand. The mechanisms that do survive — iOS Supervised with Single
+App Mode, Android device-owner lock task — need MDM or provisioning that is not in
+scope for one shop. **The honest position: opening the tablets is a manual step in the
+morning routine, and it belongs in the staff guide rather than being pretended away.**
+
+Rule 8 — unfinished sales come back on screen at the correct step — is a property of the
+data model, not the startup script, and is specified in
+[`02-fiscal-receipt-states.md`](02-fiscal-receipt-states.md) §5.
 
 ### 4.3 Backups
 
 SQLite in WAL mode **must never be backed up by copying the `.db` file** — that is the
 classic way to get a backup that restores to a corrupt or stale database.
 
-- `VACUUM INTO` a timestamped file. This is atomic and safe against a live database.
-- **After every Z-report**, which is the moment the day's money becomes final, and
-  **nightly** as a floor.
+- `VACUUM INTO` a timestamped file. This is atomic and safe against a live database,
+  and because it rebuilds the file, freed pages holding deleted customer names do not
+  survive into the backup either.
+- **Every 15 minutes during trading hours**, plus after every Z-report, plus nightly.
+
+  The 15-minute cadence is a review fix. My first draft backed up nightly and after the
+  Z-report only, which means **an SSD failure at 11:00 loses the entire morning** —
+  orders, payments and receipt records — while the fiscal device has already issued
+  those receipts legally. Restoring yesterday does not reconstruct today for the
+  accountant, and the restored database's receipt-number baseline would be a day
+  behind the device, undermining the `number_before` evidence the recovery algorithm
+  depends on. A 15-minute `VACUUM INTO` of a database this small is cheap.
 - Keep 30 days on the SSD, mirrored to a USB stick that lives in the shop.
 - **Restore is tested, not assumed.** Required test 13 — restore last night's backup on
   a clean machine and check the totals match — runs in CI against a real backup file,
@@ -257,9 +340,29 @@ release, and if they are added, rule 16 applies: no customer names.
 The rule is simple to state: **the hub never restarts itself while anything is in
 flight.**
 
-Define a *safe point*: no order open on any device, no payment captured without a
-resolved fiscal receipt, no barista ticket mid-transition, no unsent command in any
-device outbox. The hub can compute this exactly, because it is the system of record.
+Define a *safe point*. My first draft defined it as four conditions and claimed "the
+hub can compute this exactly, because it is the system of record". **The review showed
+that claim is false** on two of the four: an *unsent* command is by definition one the
+hub has never seen, held by a device that is typically offline — unobservable. And "no
+order open on any device" means one abandoned order on a tablet blocks every update
+indefinitely.
+
+Corrected definition — only conditions the hub can actually observe:
+
+- No `fiscal_receipt` in `pending`, `sent`, `unknown` or `needs_human`. **Hard block,
+  no override.**
+- No HTTP request in flight.
+- No device has acknowledged a command within the last few seconds.
+- No `shop_event` written in the last few seconds.
+
+And for the two unobservable ones, honest handling rather than a false claim:
+
+- **Unsent device commands:** the hub cannot see them, so it does not pretend to. On
+  reconnect after a restart, the device replays its outbox and idempotency (rule 9)
+  makes that harmless. This is the case the `command_log` exists for.
+- **Open orders:** a draft order survives a restart in the database (rule 8) and is
+  restored, so it does not need to block an update. It is a reason to prefer updating
+  after the Z-report, not a hard condition.
 
 - A new version is installed side by side. It does not take over.
 - The service swaps at the next safe point, or when the owner presses "update now",
@@ -286,7 +389,7 @@ test plan.
 | 1 | Money in whole bani, never float; accept `14,50` | `Bani` branded integer type; a lint rule banning float arithmetic on money; parser accepting both separators |
 | 2 | VAT rates are dated settings; every product needs a group | `vat_group` / `vat_rate(start_date)` tables; `NOT NULL` group on product; sale blocked without one |
 | 3 | Order lines carry their own copy | `order_line.snapshot_json` written at add time; nothing in pricing reads the live menu |
-| 4 | Sales never edited or deleted | No `UPDATE`/`DELETE` grants on finished sales; corrections are new rows linking back, with staff and reason |
+| 4 | Sales never edited or deleted | **SQLite `BEFORE UPDATE/DELETE` triggers that `RAISE(ABORT)`** — see data model §11. My first draft said "no `UPDATE`/`DELETE` grants", which SQLite does not have at all. Corrections are new rows linking back, with staff and reason |
 | 5 | Only the fiscal device issues the receipt | `FiscalDevice` is the only path; our own ticket print is labelled a drinks ticket and never a receipt |
 | 6 | Save payment and sale ID before contacting the device | Transaction boundary: `payment_captured` committed before the adapter is called. Ever |
 | 7 | Receipt states; resolve unknown before retry; ask a person | The state machine in `02-fiscal-receipt-states.md`, built on `GET /receipts/status` |
