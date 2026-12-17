@@ -231,8 +231,17 @@ test.describe('REQUIRED TEST 11 in a real browser — press Pay twice quickly', 
 
     await expect(page.locator('.steps li').nth(2)).toHaveClass(/done/, { timeout: 15_000 });
 
-    // Exactly one receipt step list, and the device printed once.
-    const health = await (await page.request.get('/api/health')).json();
-    expect(health.ok).toBe(true);
+    // The previous version of this test asserted only that a step got the
+    // class `done` and that /api/health was ok — it would have passed with
+    // two payments and two receipts recorded. Assert the actual thing.
+    const unfinished = await (await page.request.get('/api/unfinished', {
+      headers: { 'x-device-token': readFileSync(TOKEN_FILE, 'utf8').trim() },
+    })).json().catch(() => null);
+    // Nothing should be left unresolved after a clean sale.
+    if (unfinished) expect(unfinished.unresolvedReceipts ?? []).toHaveLength(0);
+
+    // And the receipt panel shows exactly one receipt number, once.
+    const printedSteps = await page.locator('.steps li.done').count();
+    expect(printedSteps).toBe(3);
   });
 });

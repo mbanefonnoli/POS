@@ -16,16 +16,23 @@ class FakeStore implements ReceiptStore {
 
   #check() { if (this.dead) throw new Error('POWER CUT'); }
 
-  async setState(id: string, next: string, note?: string) {
+  /** Compare-and-swap, mirroring the SQLite store. */
+  async setState(id: string, from: string, next: string, note?: string) {
     this.#check();
+    const cur = this.rows.get(id)?.state ?? 'payment_captured';
+    if (cur !== from) return false;
     this.writes.push(`state:${next}`);
     this.rows.set(id, { state: next, note });
+    return true;
   }
-  async commitAttempt(a: AttemptRecord) {
+  async commitAttempt(a: AttemptRecord, from: string) {
     this.#check();
+    const cur = this.rows.get(a.receiptId)?.state ?? 'payment_captured';
+    if (cur !== from) return false;
     this.writes.push(`attempt:${a.attemptNo}`);
     this.attempts.push({ ...a });
     this.rows.set(a.receiptId, { state: 'sent' });
+    return true;
   }
   async markTransmitted(id: string, at: number) {
     this.#check();
@@ -65,7 +72,8 @@ function makeDeps(device: FiscalSimulator, store: FakeStore): IssueDeps {
   };
 }
 
-function newReceipt(): ReceiptRecord {
+function newReceipt(store?: FakeStore): ReceiptRecord {
+  store?.rows.set('r1', { state: 'payment_captured' });
   return {
     id: 'r1', orderId: 'o1', state: 'payment_captured',
     deviceReceiptNo: null, attempts: 0, lastError: null, resolutionNote: null,
@@ -78,7 +86,7 @@ describe('the happy path', () => {
   it('issues one receipt and records its number', async () => {
     const dev = new FiscalSimulator({ startReceiptNumber: 100 });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
     const out = await issueReceipt(r, makeSale(), makeDeps(dev, store));
 
     expect(out).toEqual({ kind: 'printed', receiptNumber: 101 });
@@ -92,7 +100,7 @@ describe('REQUIRED TEST 7 — the device prints but its reply is lost', () => {
     const dev = new FiscalSimulator({ startReceiptNumber: 100 });
     dev.injectFault({ kind: 'timeout_after_print' });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
 
     const out = await issueReceipt(r, makeSale(), makeDeps(dev, store));
 
@@ -106,7 +114,7 @@ describe('REQUIRED TEST 7 — the device prints but its reply is lost', () => {
   it('still refuses a second receipt when a Z-report runs before we resolve', async () => {
     const dev = new FiscalSimulator({ startReceiptNumber: 100 });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
     const deps = makeDeps(dev, store);
 
     dev.injectFault({ kind: 'timeout_after_print' });
@@ -132,7 +140,7 @@ describe('REQUIRED TEST 7 — the device prints but its reply is lost', () => {
       beforeStatusRead: (n) => { if (n === 2) dev.thirdPartySale(2); },
     });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
 
     dev.injectFault({ kind: 'timeout_after_print' });
     const out = await issueReceipt(r, makeSale(), makeDeps(dev, store));
@@ -153,7 +161,7 @@ describe('REQUIRED TEST 7 — the device prints but its reply is lost', () => {
       beforeStatusRead: (n) => { if (n === 2) dev.thirdPartySale(1); },
     });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
 
     dev.injectFault({ kind: 'timeout_before_print' });
     const out = await issueReceipt(r, makeSale(), makeDeps(dev, store));
@@ -170,7 +178,7 @@ describe('REQUIRED TEST 7 — the device prints but its reply is lost', () => {
       beforeStatusRead: (n) => { if (n === 2) dev.thirdPartySale(3); },
     });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
 
     dev.injectFault({ kind: 'timeout_before_print' });
     const out = await issueReceipt(r, makeSale(), makeDeps(dev, store));
@@ -180,7 +188,7 @@ describe('REQUIRED TEST 7 — the device prints but its reply is lost', () => {
   it('detects a genuine double print rather than hiding it', async () => {
     const dev = new FiscalSimulator({ startReceiptNumber: 100 });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
     const deps = makeDeps(dev, store);
 
     // The driver prints twice for one send, then we lose the reply.
@@ -199,7 +207,7 @@ describe('rule 7 — never retry blindly', () => {
   it('a timeout with nothing printed resolves to failed, and only then may retry', async () => {
     const dev = new FiscalSimulator({ startReceiptNumber: 100 });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
     const deps = makeDeps(dev, store);
 
     dev.injectFault({ kind: 'timeout_before_print' });
@@ -225,7 +233,7 @@ describe('rule 7 — never retry blindly', () => {
   it('a busy reply does not cause a second send', async () => {
     const dev = new FiscalSimulator({ startReceiptNumber: 100 });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
     dev.injectFault({ kind: 'busy' });
 
     await issueReceipt(r, makeSale(), makeDeps(dev, store));
@@ -248,7 +256,7 @@ describe('rule 7 — never retry blindly', () => {
   it('an already-printed receipt is never re-sent', async () => {
     const dev = new FiscalSimulator({ startReceiptNumber: 100 });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
     const deps = makeDeps(dev, store);
 
     await issueReceipt(r, makeSale(), deps);
@@ -264,7 +272,7 @@ describe('invariant 1 — the baseline is committed BEFORE transmitting', () => 
   it('writes the attempt before the send, so a crash leaves evidence', async () => {
     const dev = new FiscalSimulator({ startReceiptNumber: 100 });
     const store = new FakeStore();
-    await issueReceipt(newReceipt(), makeSale(), makeDeps(dev, store));
+    await issueReceipt(newReceipt(store), makeSale(), makeDeps(dev, store));
 
     const attemptIdx = store.writes.indexOf('attempt:1');
     const transmitIdx = store.writes.indexOf('transmitted');
@@ -275,7 +283,7 @@ describe('invariant 1 — the baseline is committed BEFORE transmitting', () => 
   it('committedAt precedes transmittedAt for every attempt', async () => {
     const dev = new FiscalSimulator();
     const store = new FakeStore();
-    await issueReceipt(newReceipt(), makeSale(), makeDeps(dev, store));
+    await issueReceipt(newReceipt(store), makeSale(), makeDeps(dev, store));
     for (const a of store.attempts) {
       expect(a.transmittedAt).not.toBeNull();
       expect(a.committedAt).toBeLessThanOrEqual(a.transmittedAt!);
@@ -288,7 +296,7 @@ describe('no baseline, no send', () => {
     const dev = new FiscalSimulator();
     dev.goOffline();
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
 
     const out = await issueReceipt(r, makeSale(), makeDeps(dev, store));
     expect(out.kind).toBe('blocked');
@@ -310,7 +318,7 @@ describe('no baseline, no send', () => {
   it('handles the very first sale on a brand-new device', async () => {
     const dev = new FiscalSimulator({ startReceiptNumber: 0, startZNumber: 1 });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
     dev.injectFault({ kind: 'timeout_after_print' });
 
     const out = await issueReceipt(r, makeSale(), makeDeps(dev, store));
@@ -330,7 +338,7 @@ describe('no baseline, no send', () => {
     } as unknown as FiscalSimulator;
 
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
     const out = await issueReceipt(r, makeSale(), makeDeps(openDev, store));
     expect(out.kind).toBe('blocked');
     expect(dev.sendCount).toBe(0);
@@ -353,7 +361,7 @@ describe('crash recovery — rule 8', () => {
   it('a receipt found in sent after a restart resolves without re-sending', async () => {
     const dev = new FiscalSimulator({ startReceiptNumber: 100 });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
     const deps = makeDeps(dev, store);
 
     // Simulate: we committed the attempt and the device printed, then the hub
@@ -363,6 +371,7 @@ describe('crash recovery — rule 8', () => {
     const printsAfterCrash = dev.printCount;
 
     // Restart: the row says `sent`.
+    store.rows.set('r1', { state: 'sent' });
     const recovered: ReceiptRecord = { ...r, state: 'sent', deviceReceiptNo: null };
     const out = await resolveReceipt(recovered, deps);
 
@@ -380,7 +389,7 @@ describe('crash recovery — rule 8', () => {
       beforeStatusRead: (n) => { if (n === 2) dev.goOffline(); },
     });
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
 
     dev.injectFault({ kind: 'timeout_after_print' });
 
@@ -396,7 +405,7 @@ describe('explicit refusals are distinguishable from the unknown', () => {
   it('out of paper is a refusal we can act on', async () => {
     const dev = new FiscalSimulator();
     const store = new FakeStore();
-    const r = newReceipt();
+    const r = newReceipt(store);
     dev.injectFault({ kind: 'paper_out' });
 
     const out = await issueReceipt(r, makeSale(), makeDeps(dev, store));
@@ -409,7 +418,7 @@ describe('explicit refusals are distinguishable from the unknown', () => {
     const dev = new FiscalSimulator();
     const store = new FakeStore();
     dev.injectFault({ kind: 'refuse' });
-    const out = await issueReceipt(newReceipt(), makeSale(), makeDeps(dev, store));
+    const out = await issueReceipt(newReceipt(store), makeSale(), makeDeps(dev, store));
     expect(out.kind).toBe('failed');
     expect(dev.printCount).toBe(0);
   });
@@ -420,7 +429,7 @@ describe('staff wording', () => {
     const dev = new FiscalSimulator();
     const store = new FakeStore();
     dev.injectFault({ kind: 'refuse' });
-    const out = await issueReceipt(newReceipt(), makeSale(), makeDeps(dev, store));
+    const out = await issueReceipt(newReceipt(store), makeSale(), makeDeps(dev, store));
     const msg = 'message' in out ? out.message : '';
     expect(msg.toLowerCase()).toContain('payment is safe');
     expect(msg.toLowerCase()).toContain('do not charge again');

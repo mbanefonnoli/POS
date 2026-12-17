@@ -84,12 +84,93 @@ export function runOnce<T>(
     throw e;
   }
 
-  const result = work();
+  let result: T;
+  try {
+    result = work();
+  } catch (e) {
+    // Release the claim. Without this the id stays `in_flight` forever and
+    // every later attempt — including a legitimate retry after the staff
+    // member fixes whatever was wrong — is rejected as a duplicate.
+    //
+    // Deleting rather than marking failed is deliberate: the work did not
+    // happen, so there is nothing to replay, and the same id retried later
+    // should be treated as a first attempt.
+    db.prepare(`DELETE FROM command_log WHERE id = ? AND status = 'in_flight'`).run(args.commandId);
+    throw e;
+  }
 
   db.prepare(`UPDATE command_log SET status = 'complete', response_json = ?, completed_at = ? WHERE id = ?`)
     .run(JSON.stringify(result ?? null), args.now, args.commandId);
 
   return result;
+}
+
+/* ------------------------------------------------------------------ *
+ * Request validation
+ * ------------------------------------------------------------------ */
+
+export class BadRequest extends Error {
+  constructor(public readonly field: string, message: string) {
+    super(`${field}: ${message}`);
+    this.name = 'BadRequest';
+  }
+}
+
+/**
+ * A command id must be a real string.
+ *
+ * `command_log.id` is `TEXT PRIMARY KEY`, and SQLite — unlike every other
+ * database — allows NULL in a non-INTEGER primary key. A client sending
+ * `{"commandId": null}` would insert a fresh NULL-id row every time and
+ * `WHERE id = NULL` would never match, bypassing rule 9 entirely.
+ */
+export function requireCommandId(v: unknown): string {
+  if (typeof v !== 'string' || v.length < 8 || v.length > 64) {
+    throw new BadRequest('commandId', 'must be a string of 8 to 64 characters');
+  }
+  return v;
+}
+
+/** A money amount from a client: a non-negative integer number of bani. */
+export function requireBani(v: unknown, field: string, { min = 0 } = {}): number {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < min) {
+    throw new BadRequest(field, `must be a whole number of bani, at least ${min}`);
+  }
+  if (v > 100_000_000) throw new BadRequest(field, 'is implausibly large');
+  return v;
+}
+
+export function requireQuantity(v: unknown): number {
+  if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1 || v > 99) {
+    throw new BadRequest('quantity', 'must be a whole number from 1 to 99');
+  }
+  return v;
+}
+
+export function requireOneOf<T extends string>(v: unknown, field: string, allowed: readonly T[]): T {
+  if (typeof v !== 'string' || !allowed.includes(v as T)) {
+    throw new BadRequest(field, `must be one of ${allowed.join(', ')}`);
+  }
+  return v as T;
+}
+
+/** Options supplied by a device are never trusted for their surcharges. */
+export function priceOptions(db: Db, raw: unknown): ChosenOption[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new BadRequest('options', 'must be a list');
+  if (raw.length > 12) throw new BadRequest('options', 'too many');
+
+  return raw.map((o) => {
+    const id = (o as { id?: unknown })?.id;
+    if (typeof id !== 'string') throw new BadRequest('options', 'each option needs an id');
+    const row = db.prepare(
+      `SELECT id, kind, name, surcharge_bani FROM option_choice WHERE id = ? AND removed_at IS NULL`,
+    ).get(id) as { id: string; kind: 'size' | 'milk' | 'extra'; name: string; surcharge_bani: number } | undefined;
+    if (!row) throw new BadRequest('options', `unknown option ${id}`);
+    // The SURCHARGE comes from the database, never from the request. A device
+    // that sends its own price is ignored rather than believed.
+    return { kind: row.kind, id: row.id, name: row.name, surchargeBani: row.surcharge_bani };
+  });
 }
 
 /* ------------------------------------------------------------------ *
@@ -154,7 +235,8 @@ export type Unavailable =
   | { reason: 'sold_out'; productId: string; name: string }
   | { reason: 'removed'; productId: string; name: string }
   | { reason: 'no_price'; productId: string; name: string }
-  | { reason: 'no_vat_group'; productId: string; name: string };
+  | { reason: 'no_vat_group'; productId: string; name: string }
+  | { reason: 'vat_unconfirmed'; productId: string; name: string };
 
 export interface AvailableProduct {
   id: string; name: string; vatGroupId: string; priceBani: Bani; options: string;
@@ -180,6 +262,15 @@ export function checkAvailable(
   if (p.removed_at !== null) return { ok: false, problem: { reason: 'removed', productId, name: p.name } };
   if (p.sold_out === 1) return { ok: false, problem: { reason: 'sold_out', productId, name: p.name } };
   if (!p.vat_group_id) return { ok: false, problem: { reason: 'no_vat_group', productId, name: p.name } };
+
+  // Rule 2: the accountant confirms each VAT group. Until they have, the
+  // product cannot be sold. Without this check, the placeholder groups the
+  // hub seeds itself would quietly be used for real trading.
+  const group = db.prepare(`SELECT confirmed_at FROM vat_group WHERE id = ?`).get(p.vat_group_id) as
+    { confirmed_at: number | null } | undefined;
+  if (!group || group.confirmed_at === null) {
+    return { ok: false, problem: { reason: 'vat_unconfirmed', productId, name: p.name } };
+  }
 
   const price = db
     .prepare(
@@ -285,6 +376,37 @@ export function orderTotal(db: Db, orderId: string): Bani {
     .prepare(`SELECT line_total_bani FROM order_line WHERE order_id = ? AND voided_at IS NULL`)
     .all(orderId) as Array<{ line_total_bani: number }>;
   return sum(rows.map((r) => bani(r.line_total_bani)));
+}
+
+/**
+ * Change a line's quantity, keeping its snapshot.
+ *
+ * The screens originally did this as remove-then-re-add, which took a FRESH
+ * snapshot from the live menu — so pressing minus on a line after the owner
+ * changed the price silently re-priced it. That is exactly what rule 3
+ * forbids, and it also meant a sold-out product could make the line vanish
+ * when the re-add was refused.
+ *
+ * Here the stored `unit_price_bani` is reused and only the quantity and the
+ * line total move.
+ */
+export function setQuantity(
+  db: Db, orderId: string, lineId: string, quantity: number, now: number,
+): { totalBani: Bani } {
+  const order = db.prepare(`SELECT state FROM "order" WHERE id = ?`).get(orderId) as { state: string } | undefined;
+  if (!order) throw new Error(`no such order: ${orderId}`);
+  if (order.state !== 'draft') throw new OrderNotDraft(orderId, order.state);
+
+  const line = db.prepare(
+    `SELECT unit_price_bani FROM order_line WHERE id = ? AND order_id = ? AND voided_at IS NULL`,
+  ).get(lineId, orderId) as { unit_price_bani: number } | undefined;
+  if (!line) throw new Error(`no such line: ${lineId}`);
+
+  db.prepare(`UPDATE order_line SET quantity = ?, line_total_bani = ? WHERE id = ?`)
+    .run(quantity, mul(bani(line.unit_price_bani), quantity), lineId);
+
+  void now;
+  return { totalBani: orderTotal(db, orderId) };
 }
 
 /* ------------------------------------------------------------------ *

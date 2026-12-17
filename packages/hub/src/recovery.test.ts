@@ -31,8 +31,9 @@ function seedInto(d: Db) {
     .run(deviceId, shopId, 'Counter', 'x', ownerId, NOW);
   d.prepare(`INSERT INTO business_day (id,shop_id,business_date,opened_at) VALUES (?,?,?,?)`)
     .run(dayId, shopId, TODAY, NOW);
-  d.prepare(`INSERT INTO vat_group (id,shop_id,code,name,device_group) VALUES (?,?,?,?,?)`)
-    .run(vatId, shopId, 'B', 'Drinks', 'B');
+  d.prepare(`INSERT INTO vat_group (id,shop_id,code,name,device_group,confirmed_by,confirmed_at)
+              VALUES (?,?,?,?,?,'accountant',?)`)
+    .run(vatId, shopId, 'B', 'Drinks', 'B', NOW);
   d.prepare(`INSERT INTO vat_rate (id,vat_group_id,rate_bp,starts_on,created_at,created_by) VALUES (?,?,?,?,?,?)`)
     .run(ulid(), vatId, 1100, '2020-01-01', NOW, ownerId);
   d.prepare(`INSERT INTO product (id,shop_id,name,category,vat_group_id,drawing,tile_colour,options)
@@ -119,10 +120,14 @@ describe('REQUIRED TEST 5 — power cut after payment, before the receipt', () =
     const { SqliteReceiptStore } = await import('./payment.js');
     const s = new SqliteReceiptStore(store, () => NOW);
     const attemptId = ulid();
-    await s.commitAttempt({
+    // The receipt is in payment_captured, so move it to pending first — the
+    // same path issueReceipt takes — then win the compare-and-swap.
+    await s.setState(rec.id, 'payment_captured', 'pending');
+    const won = await s.commitAttempt({
       id: attemptId, receiptId: rec.id, attemptNo: 1, attemptUuid: 'u1',
       numberBefore: 50, zNumberBefore: 1, committedAt: NOW, transmittedAt: null,
-    });
+    }, 'pending');
+    expect(won).toBe(true);
     await dev.send({ ...sale, attemptUuid: 'u1' });   // prints; reply "lost"
 
     powerCut();

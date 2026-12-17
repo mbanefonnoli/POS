@@ -10,7 +10,7 @@
  */
 
 import { readFileSync, existsSync } from 'node:fs';
-import { join, extname, resolve } from 'node:path';
+import { join, extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 import { ulid } from 'ulid';
@@ -53,10 +53,21 @@ async function main() {
 
   // Serve the built screens from the hub itself. Rule 21: nothing on a
   // selling screen may depend on an outside website.
+  const screensRoot = resolve(SCREENS);
+
   app.get('/*', async (req, reply) => {
     const url = (req.params as { '*': string })['*'] || 'index.html';
     if (url.startsWith('api/')) return reply.code(404).send({ error: 'not_found' });
-    const file = join(SCREENS, url);
+
+    // Containment check. Fastify percent-decodes the wildcard, so a request
+    // for /%2e%2e%2f%2e%2e%2fshop.db arrives here as '../../shop.db'. Without
+    // this, anyone on the shop LAN could download the database — PIN hashes,
+    // device tokens, customer names, every sale.
+    const file = resolve(screensRoot, url);
+    if (file !== screensRoot && !file.startsWith(screensRoot + sep)) {
+      return reply.code(404).send({ error: 'not_found' });
+    }
+
     const target = existsSync(file) && extname(file) ? file : join(SCREENS, 'index.html');
     if (!existsSync(target)) {
       return reply.code(503).type('text/plain')
@@ -79,6 +90,20 @@ async function main() {
   console.log('  │  FISCAL DEVICE: SIMULATOR                              │');
   console.log('  │  No receipt issued by this hub is a legal receipt.     │');
   console.log('  └────────────────────────────────────────────────────────┘');
+
+  const placeholder = db.prepare(
+    `SELECT count(*) c FROM vat_group WHERE confirmed_by = 'SEED-PLACEHOLDER'`,
+  ).get() as { c: number };
+  if (placeholder.c > 0) {
+    console.log('');
+    console.log('  ┌────────────────────────────────────────────────────────┐');
+    console.log('  │  VAT GROUPS ARE PLACEHOLDERS                           │');
+    console.log('  │  ' + String(placeholder.c).padEnd(2) +
+                ' group(s) confirmed by SEED-PLACEHOLDER, not by an    │');
+    console.log('  │  accountant. Rates and groups must be confirmed        │');
+    console.log('  │  before the shop trades. See docs/05-open-questions.   │');
+    console.log('  └────────────────────────────────────────────────────────┘');
+  }
   console.log('');
   console.log(`  Counter:      http://localhost:${PORT}/`);
   console.log(`  Pairing code: ${code}`);
@@ -96,14 +121,19 @@ async function seed(db: ReturnType<typeof openDb>, shopId: string) {
   db.prepare(`INSERT INTO staff (id,shop_id,name,role,pin_hash,created_at) VALUES (?,?,?,?,?,?)`)
     .run(staffId, shopId, 'Ana', 'staff', await hashPin('5092'), now);
 
-  // VAT groups MUST be confirmed by the accountant before real trading.
-  // These are placeholders so the hub can start; confirmed_by is NULL
-  // precisely so it is visible that nobody has signed them off.
+  // VAT groups must be confirmed by the accountant before real trading, and
+  // `checkAvailable` refuses to sell a product whose group is unconfirmed.
+  //
+  // The demo seed marks them confirmed by 'SEED-PLACEHOLDER' so the hub is
+  // usable out of the box — and the startup banner names that string, so
+  // nobody can mistake it for an accountant's sign-off.
   const vDrink = ulid(), vFood = ulid();
-  db.prepare(`INSERT INTO vat_group (id,shop_id,code,name,device_group) VALUES (?,?,?,?,?)`)
-    .run(vDrink, shopId, 'B', 'Drinks — UNCONFIRMED', 'B');
-  db.prepare(`INSERT INTO vat_group (id,shop_id,code,name,device_group) VALUES (?,?,?,?,?)`)
-    .run(vFood, shopId, 'C', 'Food — UNCONFIRMED', 'C');
+  for (const [id, code, name, grp] of [
+    [vDrink, 'B', 'Drinks', 'B'], [vFood, 'C', 'Food', 'C'],
+  ] as const) {
+    db.prepare(`INSERT INTO vat_group (id,shop_id,code,name,device_group,confirmed_by,confirmed_at)
+                VALUES (?,?,?,?,?,'SEED-PLACEHOLDER',?)`).run(id, shopId, code, name, grp, now);
+  }
   for (const g of [vDrink, vFood]) {
     db.prepare(`INSERT INTO vat_rate (id,vat_group_id,rate_bp,starts_on,created_at,created_by) VALUES (?,?,?,?,?,?)`)
       .run(ulid(), g, 1100, '2020-01-01', now, ownerId);

@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto';
 const NOW = 1_700_000_000_000;
 let db: Db, app: FastifyInstance, dev: FiscalSimulator;
 let shopId: string, ownerId: string, staffId: string, vatId: string, cappuccino: string, croissant: string;
-let token: string, deviceId: string;
+let token: string, deviceId: string, sizeLarge: string;
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 
@@ -27,8 +27,9 @@ beforeEach(async () => {
     .run(staffId, shopId, 'Ana', 'staff', await hashPin('5092'), NOW);
   db.prepare(`INSERT INTO device (id,shop_id,label,token_hash,paired_by,paired_at) VALUES (?,?,?,?,?,?)`)
     .run(deviceId, shopId, 'Counter', sha(token), ownerId, NOW);
-  db.prepare(`INSERT INTO vat_group (id,shop_id,code,name,device_group) VALUES (?,?,?,?,?)`)
-    .run(vatId, shopId, 'B', 'Drinks', 'B');
+  db.prepare(`INSERT INTO vat_group (id,shop_id,code,name,device_group,confirmed_by,confirmed_at)
+              VALUES (?,?,?,?,?,'accountant',?)`)
+    .run(vatId, shopId, 'B', 'Drinks', 'B', NOW);
   db.prepare(`INSERT INTO vat_rate (id,vat_group_id,rate_bp,starts_on,created_at,created_by) VALUES (?,?,?,?,?,?)`)
     .run(ulid(), vatId, 1100, '2020-01-01', NOW, ownerId);
   for (const [id, name, price] of [[cappuccino, 'Cappuccino', 1400], [croissant, 'Croissant', 1050]] as const) {
@@ -37,6 +38,12 @@ beforeEach(async () => {
     db.prepare(`INSERT INTO product_price (id,product_id,price_bani,starts_at,created_by) VALUES (?,?,?,?,?)`)
       .run(ulid(), id, price, NOW - 1000, ownerId);
   }
+
+  // Real option rows. The hub prices options from the database and ignores
+  // whatever surcharge a device claims, so a made-up id is now rejected.
+  sizeLarge = ulid();
+  db.prepare(`INSERT INTO option_choice (id,shop_id,kind,name,surcharge_bani,scale_pct,sort_order)
+              VALUES (?,?,'size','Large',300,100,0)`).run(sizeLarge, shopId);
 
   dev = new FiscalSimulator({ startReceiptNumber: 100 });
   app = buildHub({ db, device: dev, shopId, now: () => NOW });
@@ -133,7 +140,7 @@ describe('a full sale over HTTP', () => {
 
     await app.inject({ method: 'POST', url: `/api/orders/${o.orderId}/lines`, headers: h,
       payload: { commandId: ulid(), productId: cappuccino, quantity: 1,
-                 options: [{ kind: 'size', id: 'l', name: 'Large', surchargeBani: 300 }] } });
+                 options: [{ id: sizeLarge }] } });
 
     const got = (await app.inject({ method: 'GET', url: `/api/orders/${o.orderId}`, headers: h })).json();
     expect(got.totalBani).toBe(1700);
@@ -143,7 +150,7 @@ describe('a full sale over HTTP', () => {
     expect(paid.changeBani).toBe(3300);
 
     const issued = (await app.inject({ method: 'POST', url: `/api/receipts/${paid.receiptId}/issue`,
-      headers: h, payload: {} })).json();
+      headers: h, payload: { commandId: ulid() } })).json();
     expect(issued.state).toBe('printed');
     expect(issued.receiptNumber).toBe(101);
     expect(dev.printCount).toBe(1);
@@ -218,7 +225,8 @@ describe('REQUIRED TEST 4 — repeat last order', () => {
     db.prepare(`UPDATE product SET sold_out = 1 WHERE id = ?`).run(croissant);
 
     const second = (await app.inject({ method: 'POST', url: '/api/orders', headers: h, payload: { commandId: ulid() } })).json();
-    const rep = (await app.inject({ method: 'POST', url: `/api/orders/${second.orderId}/repeat`, headers: h, payload: {} })).json();
+    const rep = (await app.inject({ method: 'POST', url: `/api/orders/${second.orderId}/repeat`, headers: h,
+      payload: { commandId: ulid() } })).json();
 
     expect(rep.added).toEqual(['Cappuccino']);
     expect(rep.skipped).toEqual(['Croissant']);
@@ -272,7 +280,7 @@ describe('the receipt over HTTP', () => {
       payload: { commandId: ulid(), method: 'cash', tenderedBani: 2000 } })).json();
 
     dev.injectFault({ kind: 'timeout_after_print' });
-    const r = (await app.inject({ method: 'POST', url: `/api/receipts/${paid.receiptId}/issue`, headers: h, payload: {} })).json();
+    const r = (await app.inject({ method: 'POST', url: `/api/receipts/${paid.receiptId}/issue`, headers: h, payload: { commandId: ulid() } })).json();
 
     expect(r.state).toBe('printed');
     expect(dev.printCount).toBe(1);
@@ -287,6 +295,15 @@ describe('the receipt over HTTP', () => {
     const paid = (await app.inject({ method: 'POST', url: `/api/orders/${o.orderId}/pay`, headers: h,
       payload: { commandId: ulid(), method: 'cash', tenderedBani: 2000 } })).json();
 
+    // Drive it to needs_human first: settling is the LAST resort for an
+    // indeterminate receipt, not a way to stamp any receipt printed.
+    const early = await app.inject({ method: 'POST', url: `/api/receipts/${paid.receiptId}/settle`,
+      headers: h, payload: { printed: true, receiptNumber: 777 } });
+    expect(early.statusCode).toBe(409);
+
+    dev.injectFault({ kind: 'timeout_before_print' });
+    db.prepare(`UPDATE fiscal_receipt SET state = 'needs_human' WHERE id = ?`).run(paid.receiptId);
+
     const settled = (await app.inject({ method: 'POST', url: `/api/receipts/${paid.receiptId}/settle`,
       headers: h, payload: { printed: true, receiptNumber: 777 } })).json();
     expect(settled.state).toBe('printed');
@@ -296,6 +313,120 @@ describe('the receipt over HTTP', () => {
 
     const audit = db.prepare(`SELECT * FROM audit_log WHERE kind = 'fiscal_resolved'`).all();
     expect(audit).toHaveLength(1);
+  });
+});
+
+describe('fixes from the end-of-phase review', () => {
+  it('two concurrent issue requests print ONE receipt', async () => {
+    const s = await signInAs('5092');
+    const h = auth(s.session);
+    const o = (await app.inject({ method: 'POST', url: '/api/orders', headers: h, payload: { commandId: ulid() } })).json();
+    await app.inject({ method: 'POST', url: `/api/orders/${o.orderId}/lines`, headers: h,
+      payload: { commandId: ulid(), productId: cappuccino, quantity: 1 } });
+    const paid = (await app.inject({ method: 'POST', url: `/api/orders/${o.orderId}/pay`, headers: h,
+      payload: { commandId: ulid(), method: 'cash', tenderedBani: 2000 } })).json();
+
+    const issue = () => app.inject({ method: 'POST', url: `/api/receipts/${paid.receiptId}/issue`,
+      headers: h, payload: { commandId: ulid() } });
+    await Promise.all([issue(), issue(), issue()]);
+
+    // The assertion that matters: the DEVICE printed once.
+    expect(dev.printCount).toBe(1);
+    const attempts = db.prepare(`SELECT count(*) c FROM fiscal_attempt WHERE receipt_id = ?`)
+      .get(paid.receiptId) as { c: number };
+    expect(attempts.c).toBe(1);
+  });
+
+  it('a negative tip is refused', async () => {
+    const s = await signInAs('5092');
+    const h = auth(s.session);
+    const o = (await app.inject({ method: 'POST', url: '/api/orders', headers: h, payload: { commandId: ulid() } })).json();
+    await app.inject({ method: 'POST', url: `/api/orders/${o.orderId}/lines`, headers: h,
+      payload: { commandId: ulid(), productId: cappuccino, quantity: 1 } });
+
+    const r = await app.inject({ method: 'POST', url: `/api/orders/${o.orderId}/pay`, headers: h,
+      payload: { commandId: ulid(), method: 'cash', tenderedBani: 0, tipBani: -1400 } });
+    expect(r.statusCode).toBe(400);
+    expect(r.json().field).toBe('tipBani');
+    const n = db.prepare(`SELECT count(*) c FROM payment`).get() as { c: number };
+    expect(n.c).toBe(0);
+  });
+
+  it('a null command id is refused rather than bypassing idempotency', async () => {
+    const s = await signInAs('5092');
+    const h = auth(s.session);
+    const r = await app.inject({ method: 'POST', url: '/api/orders', headers: h, payload: { commandId: null } });
+    expect(r.statusCode).toBe(400);
+    const n = db.prepare(`SELECT count(*) c FROM command_log`).get() as { c: number };
+    expect(n.c).toBe(0);
+  });
+
+  it('a failed command releases its id so a retry can succeed', async () => {
+    const s = await signInAs('5092');
+    const h = auth(s.session);
+    const o = (await app.inject({ method: 'POST', url: '/api/orders', headers: h, payload: { commandId: ulid() } })).json();
+    db.prepare(`UPDATE product SET sold_out = 1 WHERE id = ?`).run(cappuccino);
+
+    const cmd = ulid();
+    const first = await app.inject({ method: 'POST', url: `/api/orders/${o.orderId}/lines`, headers: h,
+      payload: { commandId: cmd, productId: cappuccino, quantity: 1 } });
+    expect(first.statusCode).toBe(409);
+
+    // Staff put it back in stock and try the same action again.
+    db.prepare(`UPDATE product SET sold_out = 0 WHERE id = ?`).run(cappuccino);
+    const second = await app.inject({ method: 'POST', url: `/api/orders/${o.orderId}/lines`, headers: h,
+      payload: { commandId: cmd, productId: cappuccino, quantity: 1 } });
+    expect(second.statusCode).toBe(200);
+  });
+
+  it('repeating twice with one command id adds the lines once', async () => {
+    const s = await signInAs('5092');
+    const h = auth(s.session);
+    const first = (await app.inject({ method: 'POST', url: '/api/orders', headers: h, payload: { commandId: ulid() } })).json();
+    await app.inject({ method: 'POST', url: `/api/orders/${first.orderId}/lines`, headers: h,
+      payload: { commandId: ulid(), productId: cappuccino, quantity: 1 } });
+    await app.inject({ method: 'POST', url: `/api/orders/${first.orderId}/pay`, headers: h,
+      payload: { commandId: ulid(), method: 'cash', tenderedBani: 5000 } });
+
+    const second = (await app.inject({ method: 'POST', url: '/api/orders', headers: h, payload: { commandId: ulid() } })).json();
+    const cmd = ulid();
+    await app.inject({ method: 'POST', url: `/api/orders/${second.orderId}/repeat`, headers: h, payload: { commandId: cmd } });
+    await app.inject({ method: 'POST', url: `/api/orders/${second.orderId}/repeat`, headers: h, payload: { commandId: cmd } });
+
+    const lines = db.prepare(`SELECT count(*) c FROM order_line WHERE order_id = ?`).get(second.orderId) as { c: number };
+    expect(lines.c).toBe(1);
+  });
+
+  it('a device cannot set its own surcharge', async () => {
+    const s = await signInAs('5092');
+    const h = auth(s.session);
+    const o = (await app.inject({ method: 'POST', url: '/api/orders', headers: h, payload: { commandId: ulid() } })).json();
+    await app.inject({ method: 'POST', url: `/api/orders/${o.orderId}/lines`, headers: h,
+      payload: { commandId: ulid(), productId: cappuccino, quantity: 1,
+                 options: [{ id: sizeLarge, surchargeBani: -1000, name: 'Free' }] } });
+
+    // 1400 + the REAL 300 surcharge, not the -1000 the device claimed.
+    const got = (await app.inject({ method: 'GET', url: `/api/orders/${o.orderId}`, headers: h })).json();
+    expect(got.totalBani).toBe(1700);
+  });
+
+  it('a session from one device is refused on another', async () => {
+    const s = await signInAs('5092');
+    const other = ulid();
+    const otherToken = 'second-device-token';
+    db.prepare(`INSERT INTO device (id,shop_id,label,token_hash,paired_by,paired_at) VALUES (?,?,?,?,?,?)`)
+      .run(other, shopId, 'Barista', sha(otherToken), ownerId, NOW);
+
+    const r = await app.inject({ method: 'GET', url: '/api/menu',
+      headers: { 'x-device-token': otherToken, 'x-session': s.session } });
+    expect(r.statusCode).toBe(401);
+  });
+
+  it('the static route cannot be walked out of', async () => {
+    for (const path of ['/../../shop.db', '/%2e%2e%2f%2e%2e%2fshop.db', '/..%2fpackage.json']) {
+      const r = await app.inject({ method: 'GET', url: path });
+      expect(r.statusCode).toBeGreaterThanOrEqual(400);
+    }
   });
 });
 

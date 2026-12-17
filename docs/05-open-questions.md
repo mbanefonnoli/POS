@@ -133,3 +133,38 @@ Recorded so they are visible rather than buried in the code.
 | The barista ticket is created at payment, not after the receipt resolves | **Changed after review.** Otherwise a paper jam stops a paid customer's drink being made | No |
 | One `attempt_uuid` per transmission attempt, not one per sale | **Changed after review.** One per sale made a genuine double print invisible to reconciliation | No |
 | `drawing` referenced by name, not tile colour | The prototype's colour lookup gives two products sharing a colour each other's picture | No — it is a bug fix |
+
+---
+
+## 5. Raised during Phase 2
+
+These came out of building, and two of them block correct trading.
+
+1. **Is a tip subject to VAT, and must it appear on the fiscal receipt?**
+   Already question 1.8, now urgent and concrete. The code currently collects
+   a tip, stores it in `payment.tip_bani`, and **does not send it to the
+   fiscal device** — `FiscalSale` has no tip field. So cash in the drawer is
+   `goods + tip` while the fiscal record is `goods`, and the till will not
+   reconcile. I have deliberately not guessed: whether a tip is part of the
+   taxable supply, a separate line, or outside the receipt entirely is the
+   accountant's call, and the answer changes the data that reaches the device.
+   **Until it is answered, the tip is an unreconciled difference. Flagging it
+   rather than papering over it.**
+
+2. **Who confirms a VAT group, and how is that recorded?** The hub now
+   refuses to sell any product whose `vat_group.confirmed_at` is NULL. The
+   demo seed marks its two groups confirmed by the literal string
+   `SEED-PLACEHOLDER` and the hub prints a warning naming it at startup.
+   Before trading, a real name and date must replace that. Phase 4 builds the
+   owner screen for it.
+
+3. **What timezone is the business day?** The hub now derives the business
+   date from `Europe/Bucharest` (overridable with `POS_TZ`), not UTC — a sale
+   at 01:00 belongs to that night's trading, and VAT rates resolve against
+   this date. Confirm the shop's actual day boundary: if the shop closes at
+   02:00, a date that rolls at midnight splits one night's trading across two
+   business days and two Z-reports.
+
+4. **Does the shop have a domain with DNS control?** Still open from Phase 0
+   and now blocking the install: without it there is no trusted HTTPS on the
+   LAN, and the fallback is plain HTTP, which does not meet the brief.

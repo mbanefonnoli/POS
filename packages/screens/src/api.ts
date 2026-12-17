@@ -100,6 +100,13 @@ export class Api {
    * optimistically; if the hub cannot be reached, the barista is told so and
    * nothing is recorded as paid.
    */
+  /**
+   * NOTE on command ids: if the caller does not supply one, a fresh id is
+   * minted — which means a retry of the same logical action is a NEW command
+   * and rule 9's protection does not apply to it. For anything that moves
+   * money, the caller must mint the id once and pass the SAME one on retry.
+   * `confirmPayment` in app.ts does exactly that.
+   */
   async post<T>(url: string, body: Json = {}, opts: { queue?: boolean } = {}): Promise<T> {
     const commandId = (body.commandId as string) ?? newCommandId();
     const payload = { ...body, commandId };
@@ -144,7 +151,16 @@ export class Api {
           const res = await fetch(p.url, {
             method: p.method, headers: this.#headers(), body: JSON.stringify(p.body),
           });
-          if (res.ok || res.status === 409 || res.status === 403) {
+          // 403 is a settled refusal. 409 is settled EXCEPT for
+          // command_in_flight, which means the hub is still working on it —
+          // dropping that entry would discard a command that never ran and
+          // tell the staff member nothing.
+          let settled = res.ok || res.status === 403;
+          if (res.status === 409) {
+            const body = (await res.json().catch(() => ({}))) as Json;
+            settled = body.error !== 'command_in_flight';
+          }
+          if (settled) {
             this.unsent = this.unsent.filter((x) => x.commandId !== p.commandId);
           }
         } catch { return; } // still unreachable; keep the rest for next time

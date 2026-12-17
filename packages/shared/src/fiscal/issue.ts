@@ -45,9 +45,21 @@ export interface AttemptRecord {
  * have been transmitted.
  */
 export interface ReceiptStore {
-  setState(receiptId: string, next: ReceiptState, note?: string): Promise<void>;
-  /** Durably write the baseline AND the `sent` state in one transaction. */
-  commitAttempt(a: AttemptRecord): Promise<void>;
+  /**
+   * Compare-and-swap. Returns false if the row is no longer in `from` —
+   * meaning another request moved it and this one has lost the race.
+   *
+   * This is not defensive padding. The first version of this interface took
+   * only `next`, so two concurrent issue requests each held their own stale
+   * in-memory copy and one could write the state BACKWARDS to `pending`,
+   * take a second attempt number, and transmit a second legal receipt.
+   */
+  setState(receiptId: string, from: ReceiptState, next: ReceiptState, note?: string): Promise<boolean>;
+  /**
+   * Durably write the baseline AND the `sent` state in one transaction,
+   * only if the row is still in `from`. Returns false if it is not.
+   */
+  commitAttempt(a: AttemptRecord, from: ReceiptState): Promise<boolean>;
   markTransmitted(attemptId: string, at: number): Promise<void>;
   recordOutcome(receiptId: string, r: Resolution): Promise<void>;
   nextAttemptNo(receiptId: string): Promise<number>;
@@ -68,7 +80,9 @@ export type IssueResult =
   | { kind: 'printed'; receiptNumber: number }
   | { kind: 'failed'; message: string; retryable: true }
   | { kind: 'blocked'; message: string }
-  | { kind: 'needs_human'; message: string };
+  | { kind: 'needs_human'; message: string }
+  /** Another request is already handling this receipt. Nothing was sent. */
+  | { kind: 'busy'; message: string };
 
 /**
  * Issue a receipt for a sale whose payment is ALREADY committed.
@@ -121,8 +135,16 @@ export async function issueReceipt(
     };
   }
 
-  if (receipt.state === 'payment_captured') await transition(receipt, 'pending', deps);
-  if (receipt.state === 'pending_blocked') await transition(receipt, 'pending', deps);
+  // Reach `pending` from wherever we are, so the compare-and-swap below has a
+  // known state to swap from. `failed` belongs here too: that is the retry
+  // path after staff clear a jam, and leaving it out made every retry lose
+  // the swap and report itself busy.
+  if (receipt.state !== 'pending') {
+    const moved = await transition(receipt, 'pending', deps);
+    if (!moved) {
+      return { kind: 'busy', message: 'This receipt is already being issued. Wait a moment and look again.' };
+    }
+  }
 
   // ---- Step 2: COMMIT the evidence, THEN transmit. ----
   //
@@ -140,7 +162,17 @@ export async function issueReceipt(
     committedAt: now(),
     transmittedAt: null,
   };
-  await store.commitAttempt(attempt);
+
+  // The compare-and-swap. If another request has moved this receipt while we
+  // were reading the device, we lose and send NOTHING. Without this, two
+  // concurrent issues print two legal receipts for one sale.
+  const won = await store.commitAttempt(attempt, 'pending');
+  if (!won) {
+    return {
+      kind: 'busy',
+      message: 'This receipt is already being issued. Wait a moment and look again.',
+    };
+  }
   receipt.state = 'sent';
   receipt.attempts = attempt.attemptNo;
   deps.onStatus?.('sent', 'Sending the sale to the fiscal device.');
@@ -266,10 +298,13 @@ async function transition(
   to: ReceiptState,
   deps: IssueDeps,
   note?: string,
-): Promise<void> {
-  if (receipt.state === to) return;
+): Promise<boolean> {
+  if (receipt.state === to) return true;
   assertTransition(receipt.state, to);
+  const from = receipt.state;
+  const won = await deps.store.setState(receipt.id, from, to, note);
+  if (!won) return false;   // somebody else moved it; our copy is stale
   receipt.state = to;
   if (note !== undefined) receipt.lastError = note;
-  await deps.store.setState(receipt.id, to, note);
+  return true;
 }

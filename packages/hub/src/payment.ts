@@ -23,11 +23,13 @@ import {
 export class SqliteReceiptStore implements ReceiptStore {
   constructor(private readonly db: Db, private readonly now: () => number) {}
 
-  async setState(receiptId: string, next: ReceiptState, note?: string): Promise<void> {
-    this.db.prepare(
+  /** Compare-and-swap: only moves the row if it is still in `from`. */
+  async setState(receiptId: string, from: ReceiptState, next: ReceiptState, note?: string): Promise<boolean> {
+    const r = this.db.prepare(
       `UPDATE fiscal_receipt SET state = ?, resolution_note = COALESCE(?, resolution_note), updated_at = ?
-        WHERE id = ?`,
-    ).run(next, note ?? null, this.now(), receiptId);
+        WHERE id = ? AND state = ?`,
+    ).run(next, note ?? null, this.now(), receiptId, from);
+    return r.changes === 1;
   }
 
   /**
@@ -39,15 +41,22 @@ export class SqliteReceiptStore implements ReceiptStore {
    * That is what makes it safe to conclude, after a power cut, that a row
    * still reading `pending` never reached the device.
    */
-  async commitAttempt(a: AttemptRecord): Promise<void> {
-    this.db.transaction(() => {
+  async commitAttempt(a: AttemptRecord, from: ReceiptState): Promise<boolean> {
+    return this.db.transaction(() => {
+      // Move the state FIRST, conditionally. If we do not win the swap, no
+      // attempt row is written and nothing is transmitted — which is what
+      // stops two concurrent requests printing two legal receipts.
+      const moved = this.db.prepare(
+        `UPDATE fiscal_receipt SET state = 'sent', updated_at = ? WHERE id = ? AND state = ?`,
+      ).run(a.committedAt, a.receiptId, from);
+      if (moved.changes !== 1) return false;
+
       this.db.prepare(
         `INSERT INTO fiscal_attempt
            (id, receipt_id, attempt_no, attempt_uuid, number_before, z_number_before, committed_at)
          VALUES (?,?,?,?,?,?,?)`,
       ).run(a.id, a.receiptId, a.attemptNo, a.attemptUuid, a.numberBefore, a.zNumberBefore, a.committedAt);
-      this.db.prepare(`UPDATE fiscal_receipt SET state = 'sent', updated_at = ? WHERE id = ?`)
-        .run(a.committedAt, a.receiptId);
+      return true;
     })();
   }
 
@@ -304,18 +313,36 @@ export function saleFor(db: Db, orderId: string): Omit<FiscalSale, 'attemptUuid'
   };
 }
 
+/**
+ * One issue at a time per receipt.
+ *
+ * The compare-and-swap in the store is the structural guarantee; this is the
+ * belt. Two tablets both resuming the same unresolved receipt after a restart
+ * is a realistic trigger, and there is no reason to let them both talk to the
+ * fiscal device and have one discover afterwards that it lost.
+ */
+const issuing = new Map<string, Promise<IssueResult>>();
+
 export async function issueFor(
   db: Db, receiptId: string, device: FiscalDevice, now: () => number,
 ): Promise<IssueResult> {
-  const receipt = loadReceipt(db, receiptId);
-  const sale = saleFor(db, receipt.orderId);
-  return issueReceipt(receipt, sale, {
-    device,
-    store: new SqliteReceiptStore(db, now),
-    newId: () => ulid(),
-    newUuid: () => ulid(),
-    now,
-  });
+  const running = issuing.get(receiptId);
+  if (running) return running;
+
+  const task = (async () => {
+    const receipt = loadReceipt(db, receiptId);
+    const sale = saleFor(db, receipt.orderId);
+    return issueReceipt(receipt, sale, {
+      device,
+      store: new SqliteReceiptStore(db, now),
+      newId: () => ulid(),
+      newUuid: () => ulid(),
+      now,
+    });
+  })();
+
+  issuing.set(receiptId, task);
+  try { return await task; } finally { issuing.delete(receiptId); }
 }
 
 export interface RecoveredSale {

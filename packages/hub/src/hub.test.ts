@@ -37,8 +37,9 @@ async function seed() {
 
   // VAT rates here are ARBITRARY TEST VALUES. Real ones are owner settings
   // confirmed by the accountant; none is hard-coded in the product code.
-  db.prepare(`INSERT INTO vat_group (id,shop_id,code,name,device_group) VALUES (?,?,?,?,?)`)
-    .run(vatCoffee, shopId, 'B', 'Drinks', 'B');
+  db.prepare(`INSERT INTO vat_group (id,shop_id,code,name,device_group,confirmed_by,confirmed_at)
+              VALUES (?,?,?,?,?,'accountant',?)`)
+    .run(vatCoffee, shopId, 'B', 'Drinks', 'B', NOW);
   db.prepare(`INSERT INTO vat_rate (id,vat_group_id,rate_bp,starts_on,created_at,created_by) VALUES (?,?,?,?,?,?)`)
     .run(ulid(), vatCoffee, 1100, '2020-01-01', NOW, ownerId);
 
@@ -402,9 +403,33 @@ describe('rule 2 — VAT is a dated setting', () => {
     expect(vatRateOn(db, vatCoffee, '2026-12-31')).toBe(1100);
   });
 
+  it('a product whose VAT group the accountant has not confirmed cannot be sold', () => {
+    const g = ulid();
+    db.prepare(`INSERT INTO vat_group (id,shop_id,code,name) VALUES (?,?,?,?)`).run(g, shopId, 'Y', 'Not signed off');
+    db.prepare(`INSERT INTO vat_rate (id,vat_group_id,rate_bp,starts_on,created_at,created_by) VALUES (?,?,?,?,?,?)`)
+      .run(ulid(), g, 1100, '2020-01-01', NOW, ownerId);
+    const p = ulid();
+    db.prepare(`INSERT INTO product (id,shop_id,name,category,vat_group_id,drawing,tile_colour) VALUES (?,?,?,?,?,?,?)`)
+      .run(p, shopId, 'Unsigned', 'Coffee', g, 'cup-latte', '#fff');
+    db.prepare(`INSERT INTO product_price (id,product_id,price_bani,starts_at,created_by) VALUES (?,?,?,?,?)`)
+      .run(ulid(), p, 1000, NOW - 1, ownerId);
+
+    const a = checkAvailable(db, p, NOW);
+    expect(a.ok).toBe(false);
+    if (!a.ok) expect(a.problem.reason).toBe('vat_unconfirmed');
+
+    const o = newOrder();
+    expect(() => addLine(db, { orderId: o, productId: p, quantity: 1, options: [] }, NOW)).toThrow(NotAvailable);
+
+    // Once the accountant signs it off, it sells.
+    db.prepare(`UPDATE vat_group SET confirmed_by = 'accountant', confirmed_at = ? WHERE id = ?`).run(NOW, g);
+    expect(checkAvailable(db, p, NOW).ok).toBe(true);
+  });
+
   it('a product cannot be sold with no rate in force', () => {
     const g = ulid();
-    db.prepare(`INSERT INTO vat_group (id,shop_id,code,name) VALUES (?,?,?,?)`).run(g, shopId, 'Z', 'Unconfirmed');
+    db.prepare(`INSERT INTO vat_group (id,shop_id,code,name,confirmed_by,confirmed_at) VALUES (?,?,?,?,'accountant',?)`)
+      .run(g, shopId, 'Z', 'No rate yet', NOW);
     const p = ulid();
     db.prepare(`INSERT INTO product (id,shop_id,name,category,vat_group_id,drawing,tile_colour) VALUES (?,?,?,?,?,?,?)`)
       .run(p, shopId, 'Mystery', 'Coffee', g, 'cup-latte', '#fff');

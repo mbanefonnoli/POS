@@ -68,6 +68,36 @@ function toast(text: string, undo?: () => void) {
   setTimeout(() => { toasts = toasts.filter((x) => x.id !== id); render(); }, 7000);
 }
 
+/**
+ * Call the hub and SAY SOMETHING if it fails.
+ *
+ * Replaces a scattering of `.catch(() => {})`, which swallowed exactly the
+ * refusals staff most need to see — a product gone sold out (rule 13), a
+ * price row expired, an unconfirmed VAT group.
+ */
+async function tryCall<T>(fn: () => Promise<T>): Promise<T | null> {
+  try {
+    return await fn();
+  } catch (e) {
+    if (e instanceof Unreachable) { toast(L().link.lost); return null; }
+    if (e instanceof ApiError) {
+      if (e.body.error === 'not_available') {
+        const p = e.body.problem as { name: string };
+        toast(L().order.repeatedNothing(p.name));
+        await loadMenu();
+      } else if (e.body.error === 'undo_refused') {
+        toast(L().order.undoSuperseded);
+      } else if (e.body.error === 'order_not_draft' || e.body.error === 'already_paid') {
+        toast(L().order.undoTooLate);
+      } else {
+        toast(L().common.tryAgain);
+      }
+      return null;
+    }
+    throw e;
+  }
+}
+
 /* ---------------- loading ---------------- */
 
 async function loadMenu() {
@@ -513,17 +543,42 @@ function openTill() {
 
 async function confirmPayment(method: 'cash' | 'card', tendered: number | null, tip: number) {
   const orderId = S.orderId!;
+
+  // Minted ONCE and reused on every retry of this same payment. A fresh id
+  // per attempt would make each retry a new command, and rule 9's protection
+  // would never apply to the one action where it matters most.
+  const commandId = newCommandId();
+
   try {
     const paid = await api.post<{ receiptId: string; changeBani: number }>(
       `/api/orders/${orderId}/pay`,
-      { method, ...(tendered !== null ? { tenderedBani: tendered } : {}), tipBani: tip },
+      { commandId, method, ...(tendered !== null ? { tenderedBani: tendered } : {}), tipBani: tip },
     );
     openReceipt(paid.receiptId, S.orderNumber, { change: paid.changeBani });
+    return;
   } catch (e) {
-    // Money is never taken optimistically. If the hub cannot be reached,
-    // nothing is recorded and the barista is told plainly.
+    // A lost REPLY is not a failed payment. The request may well have
+    // arrived, in which case the money is captured and a receipt is waiting.
+    // Ask the hub what it actually has rather than throwing the sale away.
+    const recovered = await findReceiptFor(orderId);
+    if (recovered) {
+      openReceipt(recovered.receiptId, S.orderNumber, { resumed: true });
+      return;
+    }
     closeDialog();
-    toast(e instanceof Unreachable ? L().link.lost : L().receipt.failed(''));
+    toast(e instanceof Unreachable ? L().link.lost : L().common.tryAgain);
+  }
+}
+
+/** Does the hub already hold a receipt for this order? */
+async function findReceiptFor(orderId: string): Promise<{ receiptId: string } | null> {
+  try {
+    const w = await api.get<{
+      unresolvedReceipts: Array<{ receiptId: string; orderId: string }>;
+    }>('/api/unfinished');
+    return w.unresolvedReceipts.find((r) => r.orderId === orderId) ?? null;
+  } catch {
+    return null;
   }
 }
 
@@ -687,17 +742,15 @@ function wire() {
       const line = S.lines.find((l) => l.id === el.dataset.less);
       if (!line) return;
       if (line.quantity > 1) {
-        // Quantity down is a remove-and-re-add at the lower quantity; the hub
-        // owns the snapshot either way.
-        await api.post(`/api/orders/${S.orderId}/lines/${line.id}/remove`, {}, { queue: true }).catch(() => {});
-        const opts = JSON.parse(line.optionsJson);
-        await api.post(`/api/orders/${S.orderId}/lines`, {
-          productId: line.productId, quantity: line.quantity - 1, options: opts,
-          ...(line.note ? { note: line.note } : {}),
-        }, { queue: true }).catch(() => {});
+        // A dedicated quantity route, NOT remove-and-re-add. Re-adding took a
+        // fresh snapshot from the live menu, so stepping a line down after a
+        // price change silently re-priced it — against rule 3 — and a line
+        // could vanish entirely if the re-add were refused.
+        await tryCall(() => api.post(`/api/orders/${S.orderId}/lines/${line.id}/quantity`,
+          { quantity: line.quantity - 1 }, { queue: true }));
       } else {
-        const res = await api.post<{ undoId: string }>(
-          `/api/orders/${S.orderId}/lines/${line.id}/remove`, {}, { queue: true }).catch(() => null);
+        const res = await tryCall(() => api.post<{ undoId: string }>(
+          `/api/orders/${S.orderId}/lines/${line.id}/remove`, {}, { queue: true }));
         if (res) {
           toast(L().order.removed(line.name), async () => {
             try { await api.post(`/api/undo/${res.undoId}`); await refreshOrder(); render(); }
@@ -713,11 +766,8 @@ function wire() {
     if (el.dataset.more) {
       const line = S.lines.find((l) => l.id === el.dataset.more);
       if (!line) return;
-      await api.post(`/api/orders/${S.orderId}/lines`, {
-        productId: line.productId, quantity: 1,
-        options: JSON.parse(line.optionsJson),
-        ...(line.note ? { note: line.note } : {}),
-      }, { queue: true }).catch(() => {});
+      await tryCall(() => api.post(`/api/orders/${S.orderId}/lines/${line.id}/quantity`,
+        { quantity: line.quantity + 1 }, { queue: true }));
       await refreshOrder();
       render();
       return;
@@ -733,8 +783,8 @@ function wire() {
 
     if (act === 'repeat') {
       const orderId = await ensureOrder();
-      const res = await api.post<{ added: string[]; skipped: string[] }>(
-        `/api/orders/${orderId}/repeat`, {}).catch(() => null);
+      const res = await tryCall(() => api.post<{ added: string[]; skipped: string[] }>(
+        `/api/orders/${orderId}/repeat`, {}));
       if (res) {
         await refreshOrder();
         toast(
@@ -749,7 +799,7 @@ function wire() {
 
     if (act === 'clear') {
       for (const l of S.lines) {
-        await api.post(`/api/orders/${S.orderId}/lines/${l.id}/remove`, {}, { queue: true }).catch(() => {});
+        await tryCall(() => api.post(`/api/orders/${S.orderId}/lines/${l.id}/remove`, {}, { queue: true }));
       }
       await refreshOrder();
       toast(L().order.cleared);
