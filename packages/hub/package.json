@@ -1,0 +1,16 @@
+{
+  "name": "@pos/hub",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "scripts": { "dev": "node --experimental-strip-types src/main.ts" },
+  "dependencies": {
+    "@pos/shared": "*",
+    "better-sqlite3": "^11.7.0",
+    "fastify": "^5.2.0",
+    "@node-rs/argon2": "^2.0.2",
+    "ulid": "^2.3.0"
+  },
+  "devDependencies": { "@types/better-sqlite3": "^7.6.12" }
+}
