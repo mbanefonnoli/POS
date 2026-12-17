@@ -44,9 +44,14 @@
 
   --on-cherry: #fff;
   --on-cherry-mute: #f9d5dc;
-  --on-cherry-line: #b1475f;
+  /* Raised from the prototype's #b1475f (1.80:1) to clear WCAG 1.4.11's 3:1
+     in BOTH themes: 4.42:1 on cherry, 3.53:1 on cherry-lift. Also replaces a
+     separate hard-coded underline colour, so there is now one pink, not two. */
+  --on-cherry-line: #e09eae;
   --on-cherry-placeholder: #f0c3cd;
   --on-cherry-disabled: #a94a61;
+  --crema-hover: #ffd08a;
+  --hover-tint: #0000001a;
 
   --r-tile: 14px;
   --r-control: 12px;
@@ -207,9 +212,9 @@ h1, h2, h3, p { margin: 0; }
 
 @media (hover: hover) {
   .tile:hover:not(:disabled) { box-shadow: inset 0 0 0 3px #2a0c12; }
-  .pay:hover:not(:disabled) { background: #ffd08a; }
+  .pay:hover:not(:disabled) { background: var(--crema-hover); }
   .cats button:hover:not([aria-pressed='true']),
-  .tabs button:hover:not([aria-pressed='true']) { background: #0001; }
+  .tabs button:hover:not([aria-pressed='true']) { background: var(--hover-tint); }
 }
 
 .empty-menu { padding: var(--s-xxl) 0; color: var(--mute); font-size: 17px; }
@@ -226,7 +231,7 @@ h1, h2, h3, p { margin: 0; }
 .panel .top { display: flex; gap: 10px; align-items: center; }
 .customer {
   flex: 1; min-height: var(--tap); border: 0;
-  border-bottom: 2px solid #d98a9d; background: transparent;
+  border-bottom: 2px solid var(--on-cherry-line); background: transparent;
   font-size: 24px; font-weight: 600; padding: 0; color: #fff;
 }
 .customer::placeholder { color: var(--on-cherry-placeholder); opacity: 1; }
@@ -423,5 +428,7 @@ legend { font-weight: 600; font-size: 17px; padding: 0 0 6px; }
   .body { padding: var(--s-lg); }
   .chips { grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); gap: 6px; }
   .chips button { padding: 6px 4px; font-size: 15px; }
-  dialog .pay { font-size: 19px; min-height: 58px; padding: 0 10px; }
+  /* Snapped to the documented 18px item step rather than inventing a 19px
+     one for a single rule. Still bold 700, still 58px tall. */
+  dialog .pay { font-size: 18px; min-height: 58px; padding: 0 10px; }
 }

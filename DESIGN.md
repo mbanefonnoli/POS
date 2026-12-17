@@ -20,7 +20,10 @@ colors:
   cherry-deep-lift: "#7d0f28"
   on-cherry: "#ffffff"
   on-cherry-mute: "#f9d5dc"
-  on-cherry-line: "#b1475f"
+  on-cherry-line: "#e09eae"
+  on-cherry-disabled: "#a94a61"
+  crema-hover: "#ffd08a"
+  hover-tint: "#0000001a"
   on-cherry-placeholder: "#f0c3cd"
 typography:
   display:
@@ -56,6 +59,36 @@ typography:
   detail:
     fontFamily: "Gabarito, 'Trebuchet MS', sans-serif"
     fontSize: "15px"
+    fontWeight: 400
+    lineHeight: 1.3
+  nav:
+    fontFamily: "Gabarito, 'Trebuchet MS', sans-serif"
+    fontSize: "17px"
+    fontWeight: 600
+    lineHeight: 1.2
+  dialog-title:
+    fontFamily: "Gabarito, 'Trebuchet MS', sans-serif"
+    fontSize: "22px"
+    fontWeight: 600
+    lineHeight: 1.15
+  ticket-item:
+    fontFamily: "Gabarito, 'Trebuchet MS', sans-serif"
+    fontSize: "20px"
+    fontWeight: 600
+    lineHeight: 1.2
+  change:
+    fontFamily: "Gabarito, 'Trebuchet MS', sans-serif"
+    fontSize: "34px"
+    fontWeight: 700
+    lineHeight: 1
+  display-phone:
+    fontFamily: "Gabarito, 'Trebuchet MS', sans-serif"
+    fontSize: "42px"
+    fontWeight: 700
+    lineHeight: 1
+  caption:
+    fontFamily: "Gabarito, 'Trebuchet MS', sans-serif"
+    fontSize: "14px"
     fontWeight: 400
     lineHeight: 1.3
 rounded:
@@ -176,8 +209,20 @@ contradicts on its first render.)
 `paper #ffffff`, `mute #6d4a51` for secondary text, `line #dcc9cd` for borders.
 
 **On-cherry set.** Text and chrome sitting on the cherry panel: `on-cherry #ffffff`,
-`on-cherry-mute #f9d5dc` for secondary text, `on-cherry-line #b1475f` for row dividers,
-`on-cherry-placeholder #f0c3cd`. These exist because grey on cherry reads as broken.
+`on-cherry-mute #f9d5dc` for secondary text, `on-cherry-line #e09eae` for row dividers
+and the customer-name underline, `on-cherry-placeholder #f0c3cd`. These exist because
+grey on cherry reads as broken.
+
+The divider was raised from the prototype's `#b1475f` after the audit: at 1.80:1 it
+failed WCAG 1.4.11's 3:1 for a non-text element that is doing real separating work in a
+list a barista scans under pressure. `#e09eae` gives 4.42:1 on cherry and 3.53:1 on
+cherry-lift, so it passes in both themes, and it replaced a second near-identical pink
+that was hard-coded on the customer-name underline.
+
+**Verified contrast.** Every pairing in this system was measured, in both themes: body
+text 18.1:1, muted 7.6:1, white on cherry 9.6:1, ink on crema 11.3:1, the disabled Pay
+state 5.5:1, tile text on the palest and darkest tiles 15.7:1 and 11.8:1, and the dark
+palette 7.7–16.7:1. No pairing is below its threshold.
 
 **Warn.** `warn #a3123a` for invalid input and failed steps. Note it is close to cherry
 by design: the system does not shout in a different hue, it marks the specific thing.
