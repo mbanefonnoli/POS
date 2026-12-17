@@ -94,10 +94,10 @@ if B is NULL or ZB is NULL:
 if ZA == ZB:                        # no Z-report happened in between
     if A == B:                      # counter did not move
         → failed        # proven not issued. Safe to send again.
-    elif A == B + 1:                # counter moved by exactly one
-        → corroborate()             # probably ours — but prove it
-    else:                           # A > B+1, or A < B
-        → needs_human   # somebody else used the device, or something is wrong
+    elif A > B:                     # counter moved — but whose receipt?
+        → corroborate()             # could be ours, could be theirs. Prove it.
+    else:                           # A < B with no Z-report
+        → needs_human   # the counter cannot run backwards on its own
 else:                               # a Z-report ran between our two reads
     → corroborate()     # the counter reset; number comparison is meaningless
 ```
@@ -112,6 +112,16 @@ corroborate():
     if no match:
         → needs_human   # cannot prove it either way
 ```
+
+**Why any forward move corroborates, rather than only `+1`.** An earlier draft of
+this algorithm sent `A > B + 1` straight to `needs_human` on the grounds that another
+sale had clearly been rung on the device. Building it showed that to be needlessly
+conservative: we hold *positive* evidence — our own `attempt_uuid` in the driver's
+executed list — that can settle the question outright, and a jump of three is no less
+answerable than a jump of one. Interrupting staff mid-rush for something the system can
+actually determine is a real cost, and if corroboration cannot find our id we still end
+up asking a person. So any forward move goes to corroboration; only a *backwards* move
+with no Z-report is unanswerable on its face.
 
 **Why `A == B + 1` is not enough on its own.** The fiscal device has its own keyboard.
 If a member of staff rang something up on it directly in the same moment, the counter
