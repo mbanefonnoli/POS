@@ -155,6 +155,11 @@ export function buildHub(opts: HubOptions): FastifyInstance {
       currentPairingCode = String(Math.floor(100000 + Math.random() * 900000));
       return currentPairingCode;
     },
+    /** Test-only: a fixed, repeatable pairing code. Never used in the shop. */
+    setPairing(code: string): string {
+      currentPairingCode = code;
+      return code;
+    },
   };
 
   /* ---------------- sign in — rule 14 ---------------- */

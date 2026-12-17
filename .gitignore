@@ -10,3 +10,10 @@ backups/
 .DS_Store
 coverage/
 *.tsbuildinfo
+e2e/.tmp/
+test-results/
+playwright-report/
+shop.db
+shop.db-wal
+shop.db-shm
+e2e/shots/
