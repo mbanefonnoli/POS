@@ -261,6 +261,35 @@ on its own track. See `02-fiscal-receipt-states.md` §6.
 
 ---
 
+### R21. The product becomes a platform before it has worked once
+**Likelihood: medium · Impact: high**
+
+Raised after Phase 2, when the intent to serve the wider hospitality industry
+came up. The failure mode is generalising for imagined restaurants before the
+one real coffee shop has taken money through this system during a real rush:
+building tables, split bills and multi-tenancy against guesses instead of
+evidence, and arriving at something that serves nobody well.
+
+*Mitigation:* the owner chose pilot-first, which is the right call and removes
+most of this risk. The quick-service assumptions are now written down in
+PRODUCT.md with where each is enforced, so reversing one is a known cost rather
+than a discovery. **The discipline to hold: no restaurant feature gets built
+until the coffee shop has traded on this for a period the owner is happy with.**
+
+### R22. One site's failure stops a business, and nobody is on call
+**Likelihood: medium · Impact: high**
+
+For one shop the owner is present and the old till is the fallback. For a
+customer's restaurant on a Friday night neither is true, and a POS that cannot
+print stops them trading.
+
+*Mitigation:* none yet, and the plan contains none — no remote monitoring, no
+remote diagnosis, no way to see a site's receipt states without being there.
+Recorded as open question 6.2. **This needs answering before a second site
+exists, not after.**
+
+---
+
 ## Accepted without mitigation
 
 - **The card terminal is not integrated.** Staff key the amount in by hand and confirm

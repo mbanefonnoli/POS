@@ -32,6 +32,9 @@ on the same hardware or a laptop.
 **Not a user — the customer.** The customer never touches the system. They are the
 reason for every speed constraint in it.
 
+**Later, not yet — other hospitality businesses.** See `## Direction`. The
+first release serves one coffee shop and is built as quick service.
+
 ## Product Purpose
 
 A point-of-sale system for one independent coffee shop in Romania that takes an order,
@@ -41,6 +44,46 @@ and puts the drinks in front of the person making them.
 Success is that a sale takes fewer seconds than the current till, that no sale is ever
 charged twice, that no receipt is ever issued twice, and that the shop can keep selling
 when the internet is down.
+
+## Direction
+
+**Updated after Phase 2.** The owner's longer-term intent is a product for the
+Romanian hospitality industry, not software for one shop.
+
+Three decisions taken when that came up:
+
+1. **The coffee shop is still the first real customer.** It gets built,
+   piloted and made to survive a real rush before anything is generalised. A
+   POS that has never taken money in a real service is a guess, and the second
+   customer is far cheaper than the first.
+2. **Quick service only in the first release.** One order, one payment, paid
+   immediately. That covers cafes, bakeries, takeaways and bars honestly.
+   Table service is a different order lifecycle and is not being built yet.
+3. **Who owns and supports the hardware at each site is undecided.** Recorded
+   as an open commercial question rather than silently assumed.
+
+What this changes today: nothing in the build. `shop_id` is already on every
+table, `FiscalDevice` is already an interface, and the hub is already per-site
+— the Phase 0 brief asked for the data model to stay open to several shops and
+it did. What it changes is that the quick-service assumptions below are now
+*temporary* rather than permanent, and they are written down so the cost of
+reversing one is known rather than discovered.
+
+### Quick-service assumptions a restaurant would break
+
+Each is currently enforced in the schema or the rules, deliberately. Each would
+need deciding again, not just loosening.
+
+| Assumption | Where it lives | What a restaurant needs instead |
+|---|---|---|
+| One payment per order | `UNIQUE (order_id)` on `payment` | Split bills — several payments against one tab |
+| An order is paid immediately | `order.state` draft then paid | A tab open for an hour, paid at the end |
+| Lines freeze once the order leaves draft | `order_line_frozen_after_payment` trigger | Items added after a course is sent to the kitchen |
+| One ticket per order | `UNIQUE (order_id)` on `ticket` | Courses fired in waves: starters, then mains |
+| One person at one till | Session model, counter screen | Waiters each carrying several tables |
+| The customer is at the counter | The whole counter flow | A table number and a floor plan |
+
+None of these is wrong today. All of them are the right call for a counter.
 
 ## Positioning
 

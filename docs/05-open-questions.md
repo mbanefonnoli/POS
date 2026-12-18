@@ -168,3 +168,41 @@ These came out of building, and two of them block correct trading.
 4. **Does the shop have a domain with DNS control?** Still open from Phase 0
    and now blocking the install: without it there is no trusted HTTPS on the
    LAN, and the fallback is plain HTTP, which does not meet the brief.
+
+5. **Confirm the shop's closing time.** Taken from "it doesn't work till
+   midnight" that the shop closes before midnight, so a calendar-date business
+   day is safe and needs no special handling. If any site ever trades past
+   midnight, one night's work would split across two business days and two
+   Z-reports, and the day boundary would have to become a setting.
+
+---
+
+## 6. For the owner, about selling this to other businesses
+
+Recorded after Phase 2, when the intent to serve the wider hospitality industry
+came up. **None of these blocks the pilot.** They block the second customer,
+and they are cheaper to think about now than after the first install.
+
+1. **Who buys and owns the hardware at each site?** Answered "haven't thought
+   about it yet", which is a fine answer and the reason it is written here. It
+   decides whether you support one known mini PC and one fiscal device, or
+   every combination a customer already owns — a large difference in cost.
+2. **Who answers the phone at 20:00 on a Friday when a site cannot print?**
+   A POS failure stops a business trading. Whatever the plan is, the software
+   has to support it: remote monitoring, remote diagnosis, and a way to see a
+   site's receipt states without visiting. None of that exists and none of it
+   is in the current phases.
+3. **How does a new site get set up?** Today the hub seeds a demo shop on
+   first run. A real product needs menu import, VAT group setup, device
+   pairing and fiscal configuration as a guided process a non-engineer can do.
+4. **GDPR changes shape.** For one shop you are the controller of your own
+   customers' data. Selling to other businesses makes you a **processor** of
+   theirs: a data processing agreement, defined retention, breach
+   notification, and a documented position on where data lives. Rule 16's
+   end-of-day deletion helps; it is not the whole answer.
+5. **Fiscal certification varies by device.** Each model a customer owns is a
+   separate integration and a separate thing to prove. The `FiscalDevice`
+   interface keeps this contained, but contained still means an adapter, a
+   real device to test against, and a technician to confirm it.
+6. **What is the commercial model?** Per site, per terminal, per month? It
+   affects licensing, device pairing limits, and what the hub must enforce.
